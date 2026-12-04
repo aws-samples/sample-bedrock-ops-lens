@@ -19,7 +19,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Depends, Query
 
 from .. import db
-from ..filters import FilterSet, parse_filters
+from ..filters import FilterSet, PROVIDER_PREFIX, _GEO_STRIP_RE, parse_filters
 from .model_insights import BEDROCK_PRICING, _provider_of
 from .. import cost_alloc
 
@@ -34,8 +34,20 @@ router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
-# Filter helper — cost queries don't need traffic_type / provider filters,
-# only date + accounts. Keep it surgical.
+# Selection. Cost Explorer bills per account/service/day: it has no endpoint and
+# no provider dimension. A selected endpoint or provider is therefore served
+# from the shared allocation (its token-cost share of each charge), never from a
+# narrower SQL filter over f_daily_cost. Ignoring the provider filter here used
+# to leave every figure on this tab unchanged when a provider was chosen.
+# ---------------------------------------------------------------------------
+def _is_selection(f: FilterSet) -> bool:
+    """True when the view is narrower than the whole Cost Explorer scope."""
+    return (f.endpoint in ("runtime", "mantle") or f.provider != "all"
+            or any(name == "provider" for name, _ in (f.invalid or ())))
+
+
+# ---------------------------------------------------------------------------
+# Filter helper — Cost Explorer rows are scoped by date + accounts only.
 # ---------------------------------------------------------------------------
 def _cost_where(f: FilterSet) -> tuple[str, list]:
     parts = ["event_date BETWEEN $1::date AND $2::date"]
@@ -104,16 +116,24 @@ async def cost_summary(f: FilterSet = Depends(parse_filters)):
     prev_f = replace(f, start=prev_start, end=prev_end)
     prev_alloc = await cost_alloc.allocate(prev_f)
 
+    selection = _is_selection(f)
     return {
-        "total_cost": round(alloc.selected_total, 6) if f.endpoint in ("runtime", "mantle") else total,
+        "total_cost": round(alloc.selected_total, 6) if selection else total,
+        # Exact Cost Explorer dollars for the same window and accounts, before
+        # any endpoint or provider selection.
         "scope_total_all_endpoints": total,
+        "selection": {"endpoint": f.endpoint, "provider": f.provider,
+                      "allocated": selection},
         "currency": cur["currency"] or "USD",
         "unique_accounts": int(cur["unique_accounts"] or 0),
         "unique_services": int(cur["unique_services"] or 0),
         "previous_total_cost": round(prev_alloc.selected_total, 6)
-            if f.endpoint in ("runtime", "mantle") else float(prev["total_cost"] or 0),
+            if selection else float(prev["total_cost"] or 0),
         "unattributed_cost": round(alloc.unattributed, 6),
         "has_unattributed": alloc.has_unattributed,
+        # Billed dollars with no usage data to attribute them to, for the whole
+        # scope. Present on every view so a selection can still say they exist.
+        "scope_unattributed_cost": round(alloc.scope_unattributed, 6),
         "by_endpoint": by_endpoint,
         "allocation_basis": alloc.basis,
         "window": {"start": f.start.isoformat(), "end": f.end.isoformat(), "days": days},
@@ -140,7 +160,7 @@ async def cost_daily(f: FilterSet = Depends(parse_filters)):
     # Endpoint slice comes from the SHARED per-(date, account) allocation, so
     # these daily values sum exactly to the headline (finding 07).
     out = []
-    if f.endpoint in ("runtime", "mantle"):
+    if _is_selection(f):
         alloc = await cost_alloc.allocate(f)
         for r in rows:
             d = r["event_date"]
@@ -215,7 +235,8 @@ async def cost_by_account(f: FilterSet = Depends(parse_filters)):
     # by the CURRENT window's endpoint fraction, which made growth wrong (the
     # audit measured a displayed 8.1% against 7.21% computed properly).
     cur_alloc = prev_alloc = None
-    if f.endpoint in ("runtime", "mantle"):
+    selection = _is_selection(f)
+    if selection:
         cur_alloc = await cost_alloc.allocate(f)
         prev_alloc = await cost_alloc.allocate(
             replace(f, start=prev_start, end=prev_end))
@@ -224,7 +245,7 @@ async def cost_by_account(f: FilterSet = Depends(parse_filters)):
     for acct, cur in cur_by_acct.items():
         prev = prev_by_acct.get(acct, 0)
         tc, pc = cur["total_cost"], prev
-        if f.endpoint in ("runtime", "mantle"):
+        if selection:
             tc = cur_alloc.by_account.get(acct, 0.0)
             pc = prev_alloc.by_account.get(acct, 0.0)
         out.append({
@@ -233,7 +254,7 @@ async def cost_by_account(f: FilterSet = Depends(parse_filters)):
             "previous_cost": pc,
             "currency": cur["currency"],
         })
-    out = [r for r in out if r["total_cost"] > 0 or f.endpoint == "all"]
+    out = [r for r in out if r["total_cost"] > 0 or not selection]
     out.sort(key=lambda x: -x["total_cost"])
     return out
 
@@ -243,23 +264,29 @@ async def cost_by_model_detailed(f: FilterSet = Depends(parse_filters)):
     """Per-model spend joined to per-model token/request volumes.
 
     Returns enough columns to derive cost-per-1M-tokens and cost-per-request
-    in the Cost tab without a second round-trip. Cost is allocated per-model
-    by token-share when CE returns consolidated Bedrock spend (same logic
-    as /cost-by-model)."""
-    where_sql, params = _cost_where(f)
+    in the Cost tab without a second round-trip.
 
-    # Per-model usage from f_daily. When an endpoint is selected, restrict usage
-    # to that endpoint so per-model token weights (and thus the allocated spend)
-    # reflect only that endpoint's activity — a runtime-only model then shows $0
-    # under mantle, never a smeared fraction.
+    Spend comes from the SHARED allocation (app/cost_alloc.py), the same numbers
+    the headline and the daily chart use. This table used to split the window's
+    whole spend by raw token counts: a different basis from the chart (priced
+    tokens, per account and day), so the three never agreed, and with a provider
+    selected the one provider's models absorbed the entire bill.
+    """
+    # Usage columns for the same selection the allocation is scoped to.
     fd_where = "event_date BETWEEN $1::date AND $2::date"
-    fd_params = [f.start, f.end]
+    fd_params: list = [f.start, f.end]
     if f.accounts:
         fd_where += f" AND accountId = ANY(${len(fd_params)+1}::text[])"
         fd_params.append(list(f.accounts))
     if f.endpoint in ("runtime", "mantle"):
         fd_where += f" AND endpoint = ${len(fd_params)+1}"
         fd_params.append(f.endpoint)
+    if f.provider != "all":
+        fd_where += (f" AND regexp_replace(modelId, '{_GEO_STRIP_RE}', '')"
+                     f" LIKE ${len(fd_params)+1}")
+        fd_params.append(PROVIDER_PREFIX.get(f.provider, f.provider + ".") + "%")
+    if any(name == "provider" for name, _ in (f.invalid or ())):
+        fd_where += " AND FALSE"
 
     usage_rows = await db.fetch(
         f"""
@@ -278,59 +305,29 @@ async def cost_by_model_detailed(f: FilterSet = Depends(parse_filters)):
         (r["modelid"] if "modelid" in r else r["modelId"]): r
         for r in usage_rows
     }
-    fleet_total_tokens = sum(int(r["total_tokens"] or 0) for r in usage_rows) or 1
 
-    # Total spend in the window — we'll allocate this proportionally if CE
-    # returns consolidated Bedrock spend.
-    cost_total = await db.fetchval(
-        f"SELECT COALESCE(SUM(total_cost), 0)::numeric FROM f_daily_cost WHERE {where_sql}",
-        *params,
-    )
-    currency = await db.fetchval(
-        f"SELECT MIN(currency) FROM f_daily_cost WHERE {where_sql}",
-        *params,
-    ) or "USD"
-
-    # Endpoint slice from the SHARED per-(date, account) allocation, so this
-    # endpoint's per-model amounts sum to the same headline the ribbon shows
-    # (previously a whole-window weight, inconsistent with the daily chart).
-    detailed_alloc = await cost_alloc.allocate(f)
-    if f.endpoint in ("runtime", "mantle"):
-        cost_total = detailed_alloc.selected_total
-
-    # Try direct per-model service rows first.
-    direct = await db.fetch(
-        f"""
-        SELECT service, SUM(total_cost)::numeric AS spend
-        FROM f_daily_cost
-        WHERE {where_sql} AND service ILIKE '%Bedrock Edition%'
-        GROUP BY service
-        """,
-        *params,
-    )
-    direct_by_label = {r["service"]: float(r["spend"]) for r in direct}
+    alloc = await cost_alloc.allocate(f)
 
     out = []
-    for model_id, u in usage.items():
-        toks = int(u["total_tokens"] or 0)
-        reqs = int(u["total_requests"] or 0)
-        # Cost: allocated proportionally by token share. (Direct per-model
-        # rows are handled by /cost-by-model; this endpoint always uses
-        # the proportional allocation so the table is consistent.)
-        spend = float(cost_total or 0) * (toks / fleet_total_tokens) if fleet_total_tokens else 0
+    for model_id in set(usage) | set(alloc.by_model):
+        u = usage.get(model_id)
+        toks = int((u["total_tokens"] if u else 0) or 0)
+        reqs = int((u["total_requests"] if u else 0) or 0)
+        spend = float(alloc.by_model.get(model_id, 0.0))
         out.append({
             "modelId":             model_id,
             "total_cost":          round(spend, 4),
-            "currency":            currency,
+            "currency":            alloc.currency,
             "total_tokens":        toks,
-            "input_tokens":        int(u["input_tokens"] or 0),
-            "output_tokens":       int(u["output_tokens"] or 0),
+            "input_tokens":        int((u["input_tokens"] if u else 0) or 0),
+            "output_tokens":       int((u["output_tokens"] if u else 0) or 0),
             "total_requests":      reqs,
             "cost_per_million_tokens": round(spend / (toks / 1_000_000), 4) if toks else None,
             "cost_per_request":    round(spend / reqs, 4) if reqs else None,
             "derived":             True,  # honest disclosure: spend allocated, not direct
+            "allocation_basis":    alloc.basis,
         })
-    out.sort(key=lambda x: -x["total_cost"])
+    out.sort(key=lambda x: (-x["total_cost"], x["modelId"]))
     return out
 
 
@@ -428,15 +425,17 @@ async def cost_by_model(
         if amt != 0
     ]
     # Unattributable charges are shown, not hidden: sum(models) + unattributed
-    # equals the same-scope CE total for the selected endpoint.
+    # equals the same-scope CE total. Each amount stays on the date it was
+    # billed. The whole sum used to be stamped on the last day of the window, so
+    # $10 billed Monday and $20 billed Tuesday drew a single $30 Tuesday bar.
     if alloc.unattributed:
-        out.append({
-            "event_date": f.end.isoformat(),
+        out.extend({
+            "event_date": d.isoformat(),
             "model_label": cost_alloc.UNATTRIBUTED_LABEL,
-            "total_cost": round(alloc.unattributed, 6),
+            "total_cost": round(amt, 6),
             "currency": alloc.currency,
             "derived": True,
             "unattributed": True,
             "allocation_basis": alloc.basis,
-        })
+        } for d, amt in sorted(alloc.unattributed_by_date.items()) if amt != 0)
     return sorted(out, key=lambda x: (x["event_date"], -x["total_cost"]))

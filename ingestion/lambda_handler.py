@@ -422,6 +422,21 @@ async def _apply_migrations() -> dict:
     return {"migrations": out, "status": "ok"}
 
 
+def _config_notes() -> list[str]:
+    """Region settings that cannot work as written, for the log and the result.
+
+    Reported, never fatal: a Region list that cannot be reached must not also
+    stop Cost Explorer ingestion, which does not use it. deploy.sh rejects these
+    before deploying; this covers a running stack and hand-set overrides.
+    """
+    try:
+        from .config import config_problems, load_config
+        errors, warnings = config_problems(load_config())
+        return errors + warnings
+    except Exception as e:  # noqa: BLE001 — diagnostics must not break ingestion
+        return [f"configuration could not be read: {type(e).__name__}: {e}"]
+
+
 # ------------------------------------------------------------------ handler
 def handler(event, context):
     """Lambda entrypoint.
@@ -466,8 +481,13 @@ def handler(event, context):
 
     print(f"[ingester] event={json.dumps(event)[:300]}  only={only}  days={days}"
           f"  logs_budget_s={logs_budget_s}")
+    config_notes = _config_notes()
+    for note in config_notes:
+        print(f"[ingester] CONFIG: {note}", flush=True)
     result = asyncio.run(_orchestrate(only=only, days=days,
                                       logs_budget_s=logs_budget_s))
+    if config_notes:
+        result["config_problems"] = config_notes
 
     # A budget stop is resumable, but does not mean ingestion is complete.
     # Errors take precedence when a run contains both outcomes.

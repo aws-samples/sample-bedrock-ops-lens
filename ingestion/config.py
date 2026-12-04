@@ -125,13 +125,133 @@ class Config:
             return _live_discover_regions(session)
         if cfg.preset in REGION_PRESETS:
             return list(REGION_PRESETS[cfg.preset])
-        # Unknown preset — fall back to default list and warn.
-        print(
-            f"WARN: unknown monitored_regions preset '{cfg.preset}', "
-            "falling back to us-eu-apac",
-            file=sys.stderr,
-        )
+        # Unknown preset — fall back to default list and warn. deploy.sh rejects
+        # this before deploying (scripts/check-config.py); a running stack keeps
+        # the historical fallback rather than starting to fail.
+        errors, _ = config_problems(self)
+        hint = errors[0] if errors else f"unknown monitored_regions preset '{cfg.preset}'"
+        print(f"WARN: {hint}\nWARN: collecting from the default us-eu-apac Regions "
+              "until this is corrected", file=sys.stderr)
         return list(REGION_PRESETS["us-eu-apac"])
+
+
+# ---------------------------------------------------------------------------
+# List values and validation
+# ---------------------------------------------------------------------------
+VALID_REGION_PRESETS = ("us-major", "us-eu-apac", "all", "explicit")
+# Shape only (us-east-1, us-gov-west-1, ap-southeast-2). Whether Bedrock is
+# offered in a Region is for the API to say; this catches typos and mis-typed
+# YAML before they become nine unreachable endpoints.
+_REGION_RE = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]{1,2}")
+
+
+def _as_list(value, key: str) -> list[str]:
+    """A YAML list, or one value / comma-separated text, as a list of strings.
+
+    `regions: us-east-1` is a STRING in YAML, and iterating a string yields its
+    characters. The ingester then called `monitoring.u.amazonaws.com`,
+    `monitoring.s.amazonaws.com`, ... for every module, collected no usage, and
+    the dashboard showed billed spend with nothing to attribute it to. Accept
+    the single-value spelling instead of exploding it.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (bool, dict, float)):
+        raise ValueError(
+            f"{key} must be a list, for example [a, b] (got {type(value).__name__})")
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (str, int)):
+            raise ValueError(
+                f"{key} must be a list of plain values, for example [a, b] "
+                f"(found {type(item).__name__})")
+        out.extend(part.strip() for part in str(item).split(",") if part.strip())
+    return out
+
+
+def _account_ids(value, key: str) -> list[str]:
+    """Account IDs as text.
+
+    YAML reads an unquoted ID as a number. One that starts with 0 then loses its
+    leading zeros (or is read as octal) and cannot be recovered, so it must be
+    quoted. A 12-digit number never came from such an ID and is accepted.
+    """
+    items = value if isinstance(value, (list, tuple)) else ([] if value is None else [value])
+    for item in items:
+        if isinstance(item, int) and not isinstance(item, bool) and len(str(item)) != 12:
+            raise ValueError(
+                f'{key}: quote account IDs, for example "012345678901". An unquoted ID '
+                "that starts with 0 is read as a number and loses its leading zeros")
+    return _as_list(value, key)
+
+
+def _section(raw: dict, name: str) -> dict:
+    value = raw.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a mapping of settings (see config.example.yaml)")
+    return value
+
+
+def config_problems(cfg: "Config") -> tuple[list[str], list[str]]:
+    """(errors, warnings) for Region settings that cannot work as written.
+
+    Errors can never collect anything; warnings are settings that are silently
+    ignored. Account scope is validated where the deployment state is known
+    (scripts/deployment-scope.py), because an update keeps the running scope.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    regs = cfg.monitored_regions
+    if regs.preset not in VALID_REGION_PRESETS:
+        try:
+            named = _as_list(regs.preset, "monitored_regions.preset")
+        except ValueError:
+            named = []
+        if named and all(_REGION_RE.fullmatch(r) for r in named):
+            errors.append(
+                f"monitored_regions.preset: '{regs.preset}' is a Region, not a preset. Use:\n"
+                f"  preset: explicit\n"
+                f"  regions: [{', '.join(named)}]")
+        else:
+            errors.append(
+                f"monitored_regions.preset: unknown preset '{regs.preset}'. "
+                f"Use one of: {', '.join(VALID_REGION_PRESETS)}")
+    elif regs.preset == "explicit":
+        if not regs.regions:
+            errors.append(
+                "monitored_regions: preset 'explicit' needs at least one Region, "
+                "for example regions: [us-east-1]")
+        for r in regs.regions:
+            if not _REGION_RE.fullmatch(r):
+                errors.append(
+                    f"monitored_regions.regions: '{r}' is not an AWS Region name "
+                    "(expected a name like us-east-1)")
+    elif regs.regions:
+        warnings.append(
+            f"monitored_regions.regions ({', '.join(regs.regions)}) is ignored because "
+            f"preset is '{regs.preset}'. Set preset: explicit to collect only from that list")
+    return errors, warnings
+
+
+def check_file(path: str | Path) -> tuple[list[str], list[str]]:
+    """Validate config.yaml as written, ignoring environment overrides.
+
+    The file is baked into the Lambda image, so this is what a deployment will
+    run with. Returns (errors, warnings); never raises for a bad file.
+    """
+    p = Path(path)
+    try:
+        cfg = load_config(p, env={})
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+        return [f"{p.name} is not valid YAML{where}: {getattr(e, 'problem', None) or e}"], []
+    except ValueError as e:
+        return [str(e)], []
+    return config_problems(cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -152,44 +272,57 @@ def _env_str(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
-def load_config(path: str | Path | None = None) -> Config:
+def load_config(path: str | Path | None = None, env=None) -> Config:
     """Load config.yaml from the project root (or `path`). Missing file
-    is OK — returns defaults with env-var overrides applied."""
+    is OK — returns defaults with env-var overrides applied.
+
+    `env` is the mapping overrides are read from (default: the process
+    environment). Pass `{}` to see the file exactly as written."""
+    env = os.environ if env is None else env
+
+    def _env_str(key: str, default):
+        return env.get(key, default)
+
+    def _env_bool(key: str, default: bool) -> bool:
+        v = env.get(key)
+        if v is None:
+            return default
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+
     p = Path(path) if path else (_project_root() / "config.yaml")
     raw: dict = {}
     if p.exists():
         with p.open() as fh:
             raw = yaml.safe_load(fh) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{p.name} must be a mapping of settings (see config.example.yaml)")
 
     # ---- env overrides -----------------------------------------------------
     deploy_region = _env_str("DEPLOY_REGION", raw.get("deploy_region", "us-east-1"))
 
-    accts_raw = raw.get("monitored_accounts") or {}
+    accts_raw = _section(raw, "monitored_accounts")
     accts_mode = _env_str("MONITORED_ACCOUNTS_MODE", accts_raw.get("mode", "single"))
-    accts_ids_env = os.environ.get("MONITORED_ACCOUNTS_IDS")
-    accts_ids = tuple(
-        str(a).strip() for a in (accts_ids_env.split(",") if accts_ids_env is not None else accts_raw.get("ids", []))
-        if str(a).strip()
-    )
+    accts_ids_env = env.get("MONITORED_ACCOUNTS_IDS")
+    accts_ids = tuple(_account_ids(
+        accts_ids_env if accts_ids_env is not None else accts_raw.get("ids"),
+        "monitored_accounts.ids"))
     if any(not re.fullmatch(r"[0-9]{12}", a) for a in accts_ids):
         raise ValueError("monitored_accounts.ids must contain only 12-digit account IDs")
-    ou_ids_env = os.environ.get("MONITORED_OU_IDS")
-    ou_ids = tuple(
-        str(o).strip() for o in (ou_ids_env.split(",") if ou_ids_env is not None else accts_raw.get("ou_ids", []) or [])
-        if str(o).strip()
-    )
+    ou_ids_env = env.get("MONITORED_OU_IDS")
+    ou_ids = tuple(_as_list(
+        ou_ids_env if ou_ids_env is not None else accts_raw.get("ou_ids"),
+        "monitored_accounts.ou_ids"))
     if any(not re.fullmatch(r"(ou-[0-9a-z]{4,32}-[0-9a-z]{8,32}|r-[0-9a-z]{4,32})", o) for o in ou_ids):
         raise ValueError("monitored_accounts.ou_ids must contain valid OU/root IDs")
     accts = MonitoredAccountsConfig(mode=accts_mode, ids=accts_ids, ou_ids=ou_ids)
 
-    regs_raw = raw.get("monitored_regions") or {}
+    regs_raw = _section(raw, "monitored_regions")
     regs_preset = _env_str("MONITORED_REGIONS_PRESET", regs_raw.get("preset", "us-eu-apac"))
-    regs_explicit_env = os.environ.get("MONITORED_REGIONS_LIST", "")
-    regs_explicit = tuple(
-        r.strip() for r in (regs_explicit_env.split(",") if regs_explicit_env else regs_raw.get("regions", []))
-        if r.strip()
-    )
-    regs = MonitoredRegionsConfig(preset=regs_preset, regions=regs_explicit)
+    regs_explicit_env = env.get("MONITORED_REGIONS_LIST", "")
+    regs_explicit = tuple(_as_list(
+        regs_explicit_env if regs_explicit_env else regs_raw.get("regions"),
+        "monitored_regions.regions"))
+    regs = MonitoredRegionsConfig(preset=str(regs_preset), regions=regs_explicit)
 
     log_raw = raw.get("invocation_logging") or {}
     log = InvocationLoggingConfig(

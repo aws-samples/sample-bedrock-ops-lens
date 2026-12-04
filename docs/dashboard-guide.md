@@ -8,7 +8,7 @@
 |---|---|
 | Overview | Total requests, accounts, tokens, error rate, spend in the window |
 | Quotas | Applied versus default quotas, peak usage, severity-coded utilisation |
-| Cost Insights | Real Cost Explorer dollars, daily trend, by-account and by-model breakdowns |
+| Cost Insights | Real Cost Explorer dollars, daily trend, by-account and by-model breakdowns. An endpoint tab or the provider filter shows that selection's allocated share |
 | Health and Errors | Errors by model, by account, daily and hourly trends |
 | Latency | p50, p90, p99 by model |
 | Capacity and Adoption | CRIS adoption, throttle rates, prompt caching opportunities, Claude 4 burndown risk |
@@ -122,6 +122,21 @@ deliberately, because they differ in coverage and trust. Quick guide:
 | Per-person **throttle, TTFT, retries, est. cost** | **Custom Attributes** tab, pivot by `user` | Proxy / client events | Client-reported | Emitter sends `user` dim |
 | **Mantle** or **direct Anthropic/OpenAI API** traffic | **Custom Attributes** tab (+ By-Provider panel) | Client events only | Client-reported | Emitter (AWS-side sources can't see this) |
 | Real **dollars** by account/service | **Cost Insights** tab | Cost Explorer | AWS-billed | Billing permissions and the appropriate account scope |
+
+### How Cost Insights splits spend
+
+Cost Explorer bills Bedrock per account, service and day. It has no model
+provider or endpoint dimension, so anything narrower than the total is an
+allocation: each day's charge is shared across the models that account used
+that day, weighted by token cost. The headline, the daily chart and the tables
+all read that one calculation, so they agree for the same selection.
+
+- **All** with no provider filter shows the exact Cost Explorer dollars.
+- **An endpoint tab or a provider filter** shows that selection's share, and the
+  headline notes the Cost Explorer total it was taken from.
+- **Unattributed** is billed spend with no token usage on the same account and
+  day. It stays on the day it was billed and belongs to no provider or
+  endpoint, so provider shares plus unattributed equal the billed total.
 
 AWS-side metrics, logs, and bills provide evidence about the activity each
 source observes. Request metadata and role-session names are caller-supplied;

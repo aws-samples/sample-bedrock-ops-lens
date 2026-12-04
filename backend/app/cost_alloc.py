@@ -27,16 +27,22 @@ CONTRACT
     the endpoint split is an ESTIMATE derived from each endpoint's priced-token
     weight. `basis` says so, and callers surface it.
   * Charges with no token basis in their (date, account) are NOT redistributed
-    onto other accounts or models: they land in `unattributed`.
+    onto other accounts or models: they land in `unattributed`, on the date
+    they were billed.
+  * A selection (endpoint, provider) is applied AFTER each charge is shared
+    across every model eligible for it. Narrowing the candidates first would
+    hand the selected provider 100% of a consolidated charge.
+        sum over providers(selected_total) + scope_unattributed == scope_total
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 
 from . import db
-from .filters import FilterSet
+from .filters import FilterSet, PROVIDER_PREFIX, _GEO_STRIP_RE
 from .routers.model_insights import BEDROCK_PRICING
 
 ALLOCATION_BASIS = "per_account_day_priced_token_share"
@@ -50,10 +56,29 @@ _SERVICE_NOISE = {
 }
 
 
+_GEO_PREFIX = re.compile(_GEO_STRIP_RE)
+
+
 def _provider_of(model_id: str | None) -> str:
+    """Provider segment of a modelId, for pricing. An inference-profile geo
+    prefix is stripped first: "us.anthropic.claude-..." is priced as anthropic.
+    Reading the prefix as the provider priced every cross-Region profile at the
+    default rate, so the same Claude traffic weighed about a sixth as much when
+    it was called through a profile."""
     if not model_id:
         return "other"
-    return model_id.split(".")[0].lower() if "." in model_id else "other"
+    stripped = _GEO_PREFIX.sub("", model_id)
+    return stripped.split(".")[0].lower() if "." in stripped else "other"
+
+
+def model_in_provider(model_id: str | None, provider: str) -> bool:
+    """The provider filter, exactly as every usage tab applies it in SQL
+    (filters.build_where): strip an inference-profile geo prefix, then match the
+    provider's leading segment. "us.anthropic.claude-..." is anthropic."""
+    if provider == "all":
+        return True
+    stripped = _GEO_PREFIX.sub("", model_id or "")
+    return stripped.startswith(PROVIDER_PREFIX.get(provider, provider + "."))
 
 
 def _priced_weight(in_tok: int, out_tok: int, model_id: str | None) -> float:
@@ -97,8 +122,13 @@ class CostAllocation:
     # Endpoint split of the whole scope. 'unknown' = charges with no token basis.
     by_endpoint: dict = field(default_factory=lambda: {"runtime": 0.0, "mantle": 0.0,
                                                        "unknown": 0.0})
-    # Everything below is for the SELECTED endpoint (or the whole scope when the
-    # selection is 'all').
+    # Charges with no token basis, for the whole scope and by the date they were
+    # billed. Independent of the selection: these dollars belong to no endpoint
+    # and no provider, and a view must be able to say they exist.
+    scope_unattributed: float = 0.0
+    unattributed_by_date: dict = field(default_factory=dict)
+    # Everything below is for the SELECTION: the chosen endpoint and provider, or
+    # the whole scope when neither is narrowed.
     selected_total: float = 0.0
     unattributed: float = 0.0
     by_model: dict = field(default_factory=dict)
@@ -121,6 +151,9 @@ class CostAllocation:
         ep = sum(self.by_endpoint.values())
         assert abs(ep - self.scope_total) <= tol, (
             f"endpoint split {ep} != scope total {self.scope_total}")
+        dated = sum(self.unattributed_by_date.values())
+        assert abs(dated - self.scope_unattributed) <= tol, (
+            f"dated unattributed {dated} != scope unattributed {self.scope_unattributed}")
 
 
 async def allocate(f: FilterSet) -> CostAllocation:
@@ -172,6 +205,11 @@ async def allocate(f: FilterSet) -> CostAllocation:
         weights[(d, acct)][key] = weights[(d, acct)].get(key, 0.0) + w
 
     sel = f.endpoint if f.endpoint in ("runtime", "mantle") else "all"
+    provider = f.provider or "all"
+    # A provider the filter layer could not honour selects nothing; it must not
+    # fall back to the whole fleet.
+    provider_invalid = any(field_name == "provider" for field_name, _ in (f.invalid or ()))
+    whole_scope = sel == "all" and provider == "all" and not provider_invalid
     out = CostAllocation()
 
     for ce in ce_rows:
@@ -204,9 +242,13 @@ async def allocate(f: FilterSet) -> CostAllocation:
         total_w = sum(cands.values())
         if total_w <= 0:
             # Billed account-day with NO token basis. Previously this money
-            # disappeared (the loop iterated token rows). Keep it visible.
+            # disappeared (the loop iterated token rows). Keep it visible, on
+            # the date it was billed: stamping the whole amount on the last day
+            # of the window drew one bar that no billing day matched.
             out.by_endpoint["unknown"] += amount
-            if sel == "all":
+            out.scope_unattributed += amount
+            out.unattributed_by_date[d] = out.unattributed_by_date.get(d, 0.0) + amount
+            if whole_scope:
                 out.selected_total += amount
                 out.unattributed += amount
                 out.has_unattributed = True
@@ -219,12 +261,17 @@ async def allocate(f: FilterSet) -> CostAllocation:
         for ep, w in ep_w.items():
             out.by_endpoint[ep] = out.by_endpoint.get(ep, 0.0) + amount * (w / total_w)
 
-        # Selected-endpoint portion, then split across that endpoint's models.
-        if sel == "all":
+        # Selected portion, then split across the selected models. The share is
+        # taken out of `total_w`, the weight of EVERY model eligible for this
+        # charge, so a provider or endpoint selection takes its own part of the
+        # charge and never the whole of it.
+        if whole_scope:
             sel_w = total_w
             sel_cands = cands
         else:
-            sel_cands = {k: w for k, w in cands.items() if k[0] == sel}
+            sel_cands = {} if provider_invalid else {
+                k: w for k, w in cands.items()
+                if (sel == "all" or k[0] == sel) and model_in_provider(k[1], provider)}
             sel_w = sum(sel_cands.values())
         if sel_w <= 0:
             continue

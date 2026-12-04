@@ -55,6 +55,16 @@ if [[ ! -r config.yaml ]]; then
     exit 1
 fi
 
+# Check config.yaml BEFORE the first AWS call. It is baked into the Lambda image,
+# so a value that cannot work (a Region written as text, a Region name used as a
+# preset) used to surface only after a full deployment, as a dashboard showing
+# billed spend with no usage. Teardown is exempt: a broken file must not stop it.
+if [[ "$ACTION" != "destroy" ]]; then
+    CONFIG_PY="$ROOT/.venv/bin/python"
+    [[ -x "$CONFIG_PY" ]] || CONFIG_PY="python3"
+    "$CONFIG_PY" "$ROOT/scripts/check-config.py" "$ROOT/config.yaml" || exit 2
+fi
+
 # Region resolution. Priority:
 #   1. DEPLOY_REGION env var
 #   2. config.yaml `deploy_region`
@@ -961,32 +971,38 @@ done
 # user has data from minute zero. Synchronous, so any failure is visible.
 #
 # Skippable via SKIP_INITIAL_INGEST=1 if the customer wants a dry-run deploy.
+#
+# The stack and the ingestion are reported SEPARATELY. A stack can deploy
+# cleanly while collection fails; printing the raw result and then "DEPLOYED"
+# hid exactly that. scripts/ingest-status.py reads Lambda's FunctionError as
+# well as each module's return code, and tells a failed module from one that
+# stopped at its time budget.
 # -----------------------------------------------------------------------------
+INGESTER_NAME="${MAIN_STACK}-ingester"
+INGEST_STATE="skipped"
+INGEST_SUMMARY="not run (SKIP_INITIAL_INGEST is set)"
 if [[ -z "${SKIP_INITIAL_INGEST:-}" ]]; then
     echo "[8/8] initial ingest run..."
-    INGESTER_NAME="${MAIN_STACK}-ingester"
-    INGEST_OUT="$(mktemp -t bol-ingest.XXXXXX.json)"
+    INGEST_OUT="$(mktemp -t bol-ingest.XXXXXX)"
+    INGEST_META="$(mktemp -t bol-ingest-meta.XXXXXX)"
+    INGEST_VERDICT="$(mktemp -t bol-ingest-verdict.XXXXXX)"
     set +e
     aws lambda invoke \
         --function-name "$INGESTER_NAME" \
         --invocation-type RequestResponse \
         --cli-read-timeout 900 \
         --region "$REGION" \
-        "$INGEST_OUT" >/tmp/bol-invoke-meta.json 2>&1
+        "$INGEST_OUT" >"$INGEST_META" 2>&1
     INGEST_RC=$?
     set -e
-    cat /tmp/bol-invoke-meta.json
-    if [[ $INGEST_RC -ne 0 ]]; then
-        echo "    WARNING: initial ingest invoke failed (rc=$INGEST_RC). Stack is up; data will populate on tomorrow's schedule."
-    else
-        echo "    ingester result:"
-        if command -v jq >/dev/null 2>&1; then
-            jq . "$INGEST_OUT" || cat "$INGEST_OUT"
-        else
-            cat "$INGEST_OUT"
-        fi
-    fi
-    rm -f "$INGEST_OUT" /tmp/bol-invoke-meta.json
+    echo "    module results:"
+    "$ER_PY" "$ROOT/scripts/ingest-status.py" --invoke-rc "$INGEST_RC" \
+        --meta "$INGEST_META" --result "$INGEST_OUT" --summary-out "$INGEST_VERDICT" || true
+    { IFS= read -r INGEST_STATE; IFS= read -r INGEST_SUMMARY; } < "$INGEST_VERDICT" || true
+    INGEST_STATE="${INGEST_STATE:-unknown}"
+    INGEST_SUMMARY="${INGEST_SUMMARY:-returned a result that could not be read}"
+    echo "    initial ingestion $INGEST_SUMMARY"
+    rm -f "$INGEST_OUT" "$INGEST_META" "$INGEST_VERDICT"
 else
     echo "[8/8] SKIP_INITIAL_INGEST=1 set — skipping initial ingest"
 fi
@@ -1001,9 +1017,20 @@ POOL_ID="$(aws cloudformation describe-stacks --stack-name "$MAIN_STACK" --regio
 
 echo
 echo "============================================================================"
-echo "✅ DEPLOYED"
+echo "✅ STACK DEPLOYED"
 echo "   Dashboard:   $DASHBOARD_URL"
 echo "   Cognito:     $COGNITO_DOMAIN"
+case "$INGEST_STATE" in
+    ok|skipped)
+        echo "   Ingestion:   initial ingestion $INGEST_SUMMARY" ;;
+    incomplete)
+        echo "   Ingestion:   ⏳ initial ingestion $INGEST_SUMMARY" ;;
+    *)
+        echo "   Ingestion:   ⚠️  initial ingestion $INGEST_SUMMARY"
+        echo "                The dashboard will be missing data until this is resolved."
+        echo "                Module output:"
+        echo "                  aws logs tail /aws/lambda/$INGESTER_NAME --since 30m --region $REGION" ;;
+esac
 echo "============================================================================"
 # Tell the operator how to actually GET IN. Without this, a first deploy ends with
 # a URL and a sign-in form that nobody can pass: sign-up is admin-create-only by

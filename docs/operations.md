@@ -21,7 +21,9 @@ aws lambda invoke \
   /tmp/bedrock-ops-lens-ingest.json
 ```
 
-Inspect both the invocation metadata and the JSON response in the output file.
+A `config_problems` entry in the response lists Region settings that cannot work
+as written, with the correction. Inspect both the invocation metadata and the
+JSON response in the output file.
 A successful API invocation alone does not establish that every ingestion
 module succeeded. Check `FunctionError`, the overall status, each module's
 return code, and logs for each expected account and Region.

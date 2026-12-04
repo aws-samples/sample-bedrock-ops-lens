@@ -150,6 +150,29 @@ Sign in and inspect ingestion freshness and the expected accounts/Regions.
 A health response verifies API availability; use the
 [ingestion checks](operations.md#daily-refresh) to establish data coverage.
 
+Deployment reports the stack and the initial ingestion separately. `STACK
+DEPLOYED` followed by `initial ingestion partially failed: cw_metrics` means the
+dashboard is up and usage collection did not complete; the line lists the
+modules to look at and the log command.
+
+### Cost Insights shows total spend but no models
+
+Total spend comes from Cost Explorer, which has no Region. The per-model split
+needs token usage from CloudWatch, collected per Region. When spend has no usage
+on the same account and day, Cost Insights shows it as **Unattributed** and
+says so in a banner. Check, in order:
+
+1. The initial ingestion line printed by `deploy.sh`, or the per-module return
+   codes from a [manual run](operations.md#daily-refresh). `cw_metrics` must be 0.
+2. `monitored_regions` in `config.yaml`. The Regions must include the Regions
+   your applications call Bedrock in. `deploy.sh` prints the resolved list as
+   `Collecting from: ...`; change the file and redeploy to alter it.
+3. For an existing VPC, a route from the Lambda subnets to CloudWatch in each
+   monitored Region.
+
+Spend dated before the usage history you have ingested is also unattributed
+until you backfill.
+
 For the deployed UI smoke test, install the frontend dependencies and Playwright's
 Chromium browser, then run from `frontend/` with credentials for your test user:
 

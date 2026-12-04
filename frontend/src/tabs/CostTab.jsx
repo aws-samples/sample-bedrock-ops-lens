@@ -38,6 +38,9 @@ function fmtCurrency(amount, currency = 'USD', { compact = false } = {}) {
   return `${sym}${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+// Label the API uses for billed spend with no usage data to attribute it to.
+const UNATTRIBUTED = '__unattributed__';
+
 function modelShort(id) {
   return (id || '').replace(/^us\./, '').replace(/^eu\./, '').replace(/^global\./, '')
     .replace(/^anthropic\./, '').replace(/^amazon\./, '').replace(/^meta\./, '')
@@ -113,7 +116,7 @@ function CostBody({ filters, endpoint, onInfo }) {
       m.set(r.event_date, (m.get(r.event_date) || 0) + Number(r.total_cost || 0));
     }
     return [...byCatDate.entries()].map(([cat, m]) => ({
-      title: modelShort(cat),
+      title: cat === UNATTRIBUTED ? 'Unattributed (no usage data)' : modelShort(cat),
       type: 'bar',
       // Sort points chronologically — the API returns rows grouped by model,
       // so without this the categorical x-axis renders days out of order
@@ -138,18 +141,50 @@ function CostBody({ filters, endpoint, onInfo }) {
     [byModelChart.data],
   );
 
+  // A selection narrows the view below the Cost Explorer total: an endpoint
+  // sub-tab, the top-bar provider filter, or both. Cost Explorer has neither
+  // dimension, so every figure on a selection is that selection's ALLOCATED
+  // share (the API applies it to the headline, chart and tables alike).
+  const onEndpoint = endpoint === 'runtime' || endpoint === 'mantle';
+  const provider = filters.provider && filters.provider !== 'all' ? filters.provider : null;
+  const isSelection = onEndpoint || !!provider;
+  // Billed spend with no usage on the same account and day. It belongs to no
+  // model, endpoint or provider, so say so instead of drawing an unexplained bar.
+  const unattributed = Number(s.scope_unattributed_cost || 0);
+  const scopeTotal = Number(s.scope_total_all_endpoints || 0);
+  const allUnattributed = scopeTotal > 0 && unattributed >= scopeTotal * 0.995;
+
   return (
     <SpaceBetween size="l">
-      {/* Provenance banner on the endpoint sub-tabs: these dollars are the real
-          CE total apportioned to this endpoint by token-cost weight, not a
-          billed per-endpoint figure (AWS bills Bedrock with no endpoint dim). */}
-      {(endpoint === 'runtime' || endpoint === 'mantle') && (
+      {/* Provenance banner on a selection: these dollars are the real CE total
+          apportioned by token-cost weight, not a billed per-endpoint or
+          per-provider figure (AWS bills Bedrock with neither dimension). */}
+      {isSelection && (
         <Alert type="info">
-          Showing <strong>bedrock-{endpoint}</strong>'s allocated share of spend —
+          Showing the allocated share of spend for{' '}
+          {provider && <strong>{provider}</strong>}
+          {provider && onEndpoint && ' on '}
+          {onEndpoint && <strong>bedrock-{endpoint}</strong>} —
           the invoice-accurate Cost Explorer total apportioned per model/account/day
-          by token-cost weight. AWS bills Bedrock without a runtime/mantle
-          dimension, so this is an allocation, not a billed per-endpoint amount.
-          Select <strong>All</strong> for the exact Cost Explorer dollars.
+          by token-cost weight. AWS bills Bedrock without an endpoint or provider
+          dimension, so this is an allocation, not a billed amount.
+          {' '}Select <strong>All</strong>{provider ? ' and clear the provider filter' : ''} for
+          the exact Cost Explorer dollars.
+        </Alert>
+      )}
+      {unattributed > 0.005 && (
+        <Alert type="warning"
+               header={allUnattributed
+                 ? 'No usage data for this period, so spend cannot be split by model'
+                 : 'Some spend is not attributed to a model'}>
+          {fmtCurrency(unattributed, currency)} of billed spend has no token usage on the
+          same account and day, so it is not attributed to any model, endpoint or
+          provider. {allUnattributed
+            ? 'Usage metrics were not collected for this period. '
+            : 'Usage metrics are missing for part of this period. '}
+          Check that the monitored Regions include the Regions where you call Bedrock
+          and that the latest ingestion run completed. This is also expected for days
+          older than the usage history that has been ingested.
         </Alert>
       )}
       {/* 1. KPI ribbon */}
@@ -164,19 +199,21 @@ function CostBody({ filters, endpoint, onInfo }) {
           // scoped response's `total_cost` is already the slice). On 'all' it
           // is the total plus the runtime·mantle split line.
           const be = s.by_endpoint;
-          const onEndpoint = (endpoint === 'runtime' || endpoint === 'mantle') && be;
-          const amount = onEndpoint ? Number(be[endpoint] || 0) : Number(s.total_cost || 0);
+          // `total_cost` is already the selection's allocated share (endpoint,
+          // provider or both), so the headline is the same number the chart
+          // and the tables add up to.
+          const amount = Number(s.total_cost || 0);
           const combined = s.scope_total_all_endpoints;
           return (
             <KpiCard title={`Total spend (${s.window?.days || '—'}d)`}
                      value={s.total_cost != null ? fmtCurrency(amount, currency) : '—'}
-                     // Endpoint split line only on the combined 'all' view, and
+                     // Endpoint split line only on the whole-scope view, and
                      // only when there's actual mantle spend to break out.
-                     split={!onEndpoint && be && Number(be.mantle) > 0
+                     split={!isSelection && be && Number(be.mantle) > 0
                        ? { runtime: fmtCurrency(Number(be.runtime || 0), currency),
                            mantle: fmtCurrency(Number(be.mantle || 0), currency) }
                        : undefined}
-                     note={!onEndpoint ? undefined
+                     note={!isSelection ? undefined
                        : combined != null
                          ? `token-cost share of ${fmtCurrency(Number(combined), currency)} (Cost Explorer total)`
                          : 'token-cost share'} />
@@ -255,7 +292,7 @@ function CostBody({ filters, endpoint, onInfo }) {
           sectionId="spend-by-model"
           onInfo={onInfo}
           description={isCostDerived
-            ? 'Spend is allocated by token share, so cost-per-token is uniform across models. Direct per-model line items appear here unaltered when Cost Explorer returns them.'
+            ? 'Spend is allocated per account and day by token-cost weight, the same basis as the headline and the daily chart.'
             : undefined}
         />
       }>

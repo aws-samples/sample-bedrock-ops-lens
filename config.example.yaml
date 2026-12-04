@@ -100,8 +100,13 @@ account_names: {}
 # -----------------------------------------------------------------------------
 monitored_regions:
   preset: us-eu-apac                                      # [MONITORED_REGIONS_PRESET]
-  # Used only when preset == "explicit":
-  regions: []
+  # Used only when preset == "explicit". A list, or one Region:
+  #   regions: [us-east-1, us-west-2]
+  #   regions: us-east-1
+  # A Region name is not a preset: to collect from one Region use
+  # `preset: explicit` with `regions`. deploy.sh checks this file first and
+  # stops with the line to change before anything is deployed.
+  regions: []                                             # [MONITORED_REGIONS_LIST]
 
 # -----------------------------------------------------------------------------
 # Bedrock model invocation logging — required to populate the per-tag
