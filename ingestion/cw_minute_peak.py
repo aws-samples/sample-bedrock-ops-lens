@@ -579,6 +579,10 @@ async def run(args) -> int:
             regions = load_config().resolved_regions()
         except Exception:  # noqa: BLE001
             regions = [os.environ.get("BEDROCK_REGION", "us-east-1")]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     days = max(1, min(int(args.days), MAX_MINUTE_DAYS))
     print(f"Ingesting minute peaks: {len(accts)} account(s), regions={regions}, "

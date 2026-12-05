@@ -36,6 +36,7 @@ import boto3
 from botocore.config import Config
 
 from .accounts import metric_window, _add_common_args, discover_accounts, session_for
+from .outcomes import note_metric_status, require_metric_data
 
 DEFAULT_DB_URL = os.environ.get(
     "DATABASE_URL",
@@ -75,6 +76,22 @@ async def _ensure_agentcore_table(conn: asyncpg.Connection) -> None:
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_f_daily_agentcore_res "
         "ON f_daily_agentcore (resource_type, resource_id, event_date)")
+    # How much of each stored day was read from CloudWatch, and when, per account
+    # and Region. _replace_target uses it to decide which of two reads of a day
+    # stands.
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS f_daily_agentcore_snapshot (
+            accountId       TEXT NOT NULL,
+            region          TEXT NOT NULL,
+            event_date      DATE NOT NULL,
+            snapshot_at     TIMESTAMPTZ NOT NULL,
+            covered_through TIMESTAMPTZ,
+            PRIMARY KEY (accountId, region, event_date)
+        )
+    """)
+    # A deployment that already created the table before it had this column.
+    await conn.execute(
+        "ALTER TABLE f_daily_agentcore_snapshot ADD COLUMN IF NOT EXISTS covered_through TIMESTAMPTZ")
 
 
 def _classify(dims: dict) -> tuple[str, str]:
@@ -100,6 +117,11 @@ def _classify(dims: dict) -> tuple[str, str]:
     return "account", "__all__"
 
 
+# ListMetrics returns only metrics that reported within the last two weeks.
+# One day of margin on the days that may be wiped and reloaded.
+LIST_METRICS_SAFE_DAYS = 13
+
+
 def _discover(cw, namespace: str) -> list[tuple[str, dict]]:
     combos: list[tuple[str, dict]] = []
     paginator = cw.get_paginator("list_metrics")
@@ -112,6 +134,7 @@ def _discover(cw, namespace: str) -> list[tuple[str, dict]]:
 
 def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    statuses: dict[str, str] = {}
     CHUNK = 500
     for i in range(0, len(queries), CHUNK):
         batch = queries[i:i + CHUNK]
@@ -125,26 +148,25 @@ def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) ->
                 kwargs["NextToken"] = next_token
             resp = cw.get_metric_data(**kwargs)
             for r in resp["MetricDataResults"]:
+                note_metric_status(statuses, r)
                 cur = out.setdefault(r["Id"], {"timestamps": [], "values": []})
-                cur["timestamps"].extend(r["Timestamps"])
-                cur["values"].extend(r["Values"])
+                cur["timestamps"].extend(r.get("Timestamps", []))
+                cur["values"].extend(r.get("Values", []))
             next_token = resp.get("NextToken")
             if not next_token:
                 break
+    # A Forbidden or failed query returns no datapoints and raises nothing.
+    require_metric_data(statuses, [q["Id"] for q in queries])
     return out
 
 
-async def _ingest_target(conn: asyncpg.Connection, account: str, region: str,
-                          session, start: datetime, end: datetime) -> int:
-    cw = _cw_client(region, session)
-    # Wipe-and-reload the window for this (account, region): the REPLACE
-    # semantics re-read the whole window anyway, and this self-heals rows
-    # whose classification changed between versions (same precedent as
-    # cw_metrics' f_hourly_errors full reload).
-    await conn.execute(
-        "DELETE FROM f_daily_agentcore WHERE accountId=$1 AND region=$2 AND event_date >= $3",
-        account, region, start.date())
-    rows_total = 0
+async def _fetch_target(cw, account: str, region: str,
+                        start: datetime, end: datetime) -> tuple[datetime, list[tuple]]:
+    """Read every namespace for one account and Region. Returns the moment the
+    read began and the rows; a query CloudWatch did not answer raises, so a
+    returned snapshot is complete. Nothing stored is touched here."""
+    snapshot_at = datetime.now(timezone.utc)
+    rows: list[tuple] = []
     for namespace in NAMESPACES:
         combos = _discover(cw, namespace)
         if not combos:
@@ -173,7 +195,6 @@ async def _ingest_target(conn: asyncpg.Connection, account: str, region: str,
 
         raw = _get_metric_data(cw, queries, start, end)
 
-        rows = []
         for qid, (name, stat, dims) in meta.items():
             rtype, rid = _classify(dims)
             for ts, v in zip(raw.get(qid, {}).get("timestamps", []),
@@ -181,7 +202,104 @@ async def _ingest_target(conn: asyncpg.Connection, account: str, region: str,
                 d = ts.astimezone(timezone.utc).date()
                 rows.append((d, account, region, namespace, rtype, rid,
                              name, stat.lower(), float(v)))
-        if rows:
+    return snapshot_at, rows
+
+
+def _covered_days(start: datetime, end: datetime) -> list:
+    """The UTC days a window covers. CloudWatch's EndTime is exclusive, so a
+    window that ends exactly at midnight does not include that day; one that
+    ends later in the day includes it as a partial day."""
+    first = start.astimezone(timezone.utc).date()
+    last = (end.astimezone(timezone.utc) - timedelta(microseconds=1)).date()
+    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
+
+
+def _covered_through(day, end: datetime) -> datetime:
+    """How far into UTC day `day` a window ending at `end` reads: the end of the
+    window, or the end of the day when the window runs past it."""
+    next_midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return min(end.astimezone(timezone.utc), next_midnight)
+
+
+def _stored_read_stands(stored, covered_through: datetime, snapshot_at: datetime) -> bool:
+    """Whether the read already stored for a day stands against a new one.
+
+    The read that covers more of the day stands. A whole run shares one window
+    end, so a scheduled run that reaches an account late can hold a shorter view
+    of today than a manual run that started after it; taking the later read
+    alone let that shorter view replace 100 invocations with 40. At equal
+    coverage the later read stands, which is how a genuine downward revision or
+    an empty day replaces what was stored. A row written before coverage was
+    recorded is compared on read time alone.
+    """
+    covered = stored["covered_through"]
+    if covered is not None and covered != covered_through:
+        return covered > covered_through
+    return stored["snapshot_at"] >= snapshot_at
+
+
+async def _replace_target(conn: asyncpg.Connection, account: str, region: str,
+                          snapshot: tuple[datetime, list[tuple]],
+                          start: datetime, end: datetime) -> int:
+    """Store a complete snapshot, day by day, except the days for which a better
+    read is already stored.
+
+    Two runs for the same account and Region can overlap (a scheduled run and a
+    manual backfill). Each used to delete the window and insert what it had
+    read, so the run that finished last won: a run that saw nothing could erase
+    rows a newer run had just saved.
+
+    For each stored day, f_daily_agentcore_snapshot keeps how far into the day
+    it was read and when. Under a transaction lock per account and Region, this
+    snapshot is applied to each day it covers unless the stored read stands
+    (see _stored_read_stands: more of the day first, then the later read):
+
+      * same window, read earlier, committing last: nothing is written and the
+        newer rows stay;
+      * a read of today up to 10:00 arriving after a read up to 10:03: today is
+        left alone, and the other days are written normally;
+      * a 90-day backfill overlapped by a newer one-day run: the backfill keeps
+        the newer day and still stores the other 89, which the regular 14-day
+        schedule would never read again;
+      * a full-day read replaces a partial one, including with nothing when
+        CloudWatch has nothing for that day.
+
+    The lock is held only for this short transaction, never during the read.
+
+    Only covered days are touched (see _covered_days: the end of the window is
+    exclusive). Of those, rows are deleted before the insert only on the days
+    ListMetrics can vouch for (LIST_METRICS_SAFE_DAYS); older days are upserted.
+    """
+    snapshot_at, rows = snapshot
+    days = _covered_days(start, end)
+    if not days:
+        return 0
+    wipe_from = max(days[0], days[-1] - timedelta(days=LIST_METRICS_SAFE_DAYS - 1))
+    async with conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))",
+                           f"agentcore:{account}:{region}")
+        stored = await conn.fetch(
+            "SELECT event_date, snapshot_at, covered_through FROM f_daily_agentcore_snapshot "
+            "WHERE accountId=$1 AND region=$2 AND event_date >= $3 AND event_date <= $4",
+            account, region, days[0], days[-1])
+        kept = {r["event_date"] for r in stored
+                if _stored_read_stands(r, _covered_through(r["event_date"], end), snapshot_at)}
+        fresh = [d for d in days if d not in kept]
+        if not fresh:
+            print(f"  [{account}/{region}] a better read is already stored for every day of this "
+                  "window; nothing is written")
+            return 0
+        if kept:
+            print(f"  [{account}/{region}] keeping {len(kept)} day(s) for which a better read is stored")
+        wipe = [d for d in fresh if d >= wipe_from]
+        if wipe:
+            await conn.execute(
+                "DELETE FROM f_daily_agentcore WHERE accountId=$1 AND region=$2 "
+                "AND event_date = ANY($3::date[])",
+                account, region, wipe)
+        fresh_days = set(fresh)
+        keep = [r for r in rows if r[0] in fresh_days]
+        if keep:
             await conn.executemany(
                 """
                 INSERT INTO f_daily_agentcore (
@@ -192,11 +310,29 @@ async def _ingest_target(conn: asyncpg.Connection, account: str, region: str,
                              resource_type, resource_id, metric_name, stat)
                 DO UPDATE SET value = EXCLUDED.value
                 """,
-                rows,
+                keep,
             )
-            rows_total += len(rows)
-    print(f"  [{account}/{region}] upserted {rows_total} f_daily_agentcore rows")
-    return rows_total
+        await conn.executemany(
+            """
+            INSERT INTO f_daily_agentcore_snapshot
+                (accountId, region, event_date, snapshot_at, covered_through)
+            VALUES ($1,$2,$3,$4,$5)
+            ON CONFLICT (accountId, region, event_date)
+            DO UPDATE SET snapshot_at = EXCLUDED.snapshot_at,
+                          covered_through = EXCLUDED.covered_through
+            """,
+            [(account, region, d, snapshot_at, _covered_through(d, end)) for d in fresh])
+    print(f"  [{account}/{region}] upserted {len(keep)} f_daily_agentcore rows")
+    return len(keep)
+
+
+async def _ingest_target(conn: asyncpg.Connection, account: str, region: str,
+                          session, start: datetime, end: datetime) -> int:
+    # Fetch everything first. The stored window used to be deleted before the
+    # first CloudWatch call, so a denied or failed query left this account and
+    # Region with no observations at all until a later run succeeded.
+    snapshot = await _fetch_target(_cw_client(region, session), account, region, start, end)
+    return await _replace_target(conn, account, region, snapshot, start, end)
 
 
 async def main() -> int:
@@ -219,6 +355,10 @@ async def main() -> int:
             regions = load_config().resolved_regions()
         except Exception:
             regions = ["us-east-1"]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     # Hour/midnight-aligned window — CloudWatch buckets align to StartTime, so an
     # unaligned start mislabels every hourly and daily bucket. See
@@ -227,6 +367,9 @@ async def main() -> int:
 
     conn = await asyncpg.connect(args.db_url)
     total = 0
+    # A skipped account or a denied Region is a failure of this run, not a note
+    # in the log: returning 0 here reported full coverage after collecting none.
+    failures: list[tuple[str, str, str]] = []
     try:
         await _ensure_agentcore_table(conn)
         for monitored in accts:
@@ -236,6 +379,7 @@ async def main() -> int:
                                       external_id=args.external_id)
             except Exception as e:
                 print(f"  [{acct}] SKIP — sts:AssumeRole failed: {e}")
+                failures.append((acct, "*", f"sts:AssumeRole failed: {type(e).__name__}"))
                 continue
             for region in regions:
                 try:
@@ -243,8 +387,14 @@ async def main() -> int:
                                                    session, start, end)
                 except Exception as e:
                     print(f"  [{acct}/{region}] ERROR: {type(e).__name__}: {e}")
+                    failures.append((acct, region, type(e).__name__))
     finally:
         await conn.close()
+    from .outcomes import failed_pairs, record_coverage
+    record_coverage("cw_agentcore", len(accts) * len(regions), failed_pairs(failures, len(regions)))
+    if failures:
+        print(f"DONE with {len(failures)} failure(s); {total} agentcore rows.")
+        return 1
     print(f"DONE. {total} agentcore rows.")
     return 0
 

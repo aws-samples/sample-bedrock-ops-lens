@@ -248,6 +248,7 @@ def pipeline(tmp_path):
     shutil.copyfile(ROOT / "setup-pipeline.sh", root / "setup-pipeline.sh")
     shutil.copyfile(ROOT / "scripts/setup-multi-account.py", root / "scripts/setup-multi-account.py")
     shutil.copyfile(ROOT / "scripts/persist-account-scope.py", root / "scripts/persist-account-scope.py")
+    shutil.copyfile(ROOT / "scripts/deploy-region.py", root / "scripts/deploy-region.py")
     (root / ".deploy-stack-name").write_text("example")
     (root / "config.yaml").write_text("deploy_region: us-east-1\n")
     bin_dir = tmp_path / "bin"
@@ -269,7 +270,8 @@ import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as stream:
-    stream.write(json.dumps({"kind": "aws", "args": args}) + "\n")
+    stream.write(json.dumps({"kind": "aws", "args": args,
+                             "region": os.environ.get("AWS_REGION")}) + "\n")
 def value(flag):
     return args[args.index(flag) + 1]
 if args[:2] == ["sts", "get-caller-identity"]:
@@ -788,3 +790,70 @@ def test_external_id_is_consistent_on_reader_and_lambda(pipeline, old, new, expe
     rollout_args = next(c["args"] for c in calls if c["kind"] == "rollout")
     assert rollout_args[rollout_args.index("--external-id") + 1] == expected
     assert env.get("BEDROCK_OPS_LENS_EXTERNAL_ID", "") == expected
+
+
+# --------------------------------------------------------------------------- #
+# The Region the pipeline acts in (from the release review)
+# --------------------------------------------------------------------------- #
+MALFORMED_CONFIG = "monitored_accounts:\n  mode: single\n  - oops\n"
+
+
+def _without_pyyaml(tmp_path):
+    shadow = tmp_path / "no_yaml"
+    shadow.mkdir(exist_ok=True)
+    (shadow / "yaml.py").write_text("raise ImportError('No module named yaml')\n")
+    return {"PYTHONPATH": str(shadow)}
+
+
+@pytest.mark.parametrize("pyyaml", [False, True], ids=["no PyYAML", "PyYAML"])
+def test_setup_stops_before_any_aws_call_when_the_config_cannot_be_read(pipeline, pyyaml):
+    """PyYAML reports a parse error for this file. Without PyYAML a fallback
+    reader printed us-east-1, and setup went on to update the scope of a stack of
+    the same name there and invoke its ingester."""
+    (pipeline.tmp / "checkout/config.yaml").write_text(MALFORMED_CONFIG)
+    completed, calls, updated = pipeline.run(
+        "--scope", "accounts", "--accounts", TARGET_A,
+        extra_env={} if pyyaml else _without_pyyaml(pipeline.tmp))
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert calls == [], "no AWS CLI call, no rollout and no scope update was made"
+    assert updated is None
+    assert "cannot determine the deployment Region" in completed.stderr
+    assert "DEPLOY_REGION" in completed.stderr
+
+
+def test_setup_without_pyyaml_stops_even_for_a_plain_config(pipeline):
+    """There is no second reader: the file is read by PyYAML or not at all."""
+    (pipeline.tmp / "checkout/config.yaml").write_text("deploy_region: eu-west-1\n")
+    completed, calls, _ = pipeline.run("--scope", "accounts", "--accounts", TARGET_A,
+                                       extra_env=_without_pyyaml(pipeline.tmp))
+    assert completed.returncode == 2 and calls == []
+    assert "PyYAML" in completed.stderr
+
+
+@pytest.mark.parametrize("config,extra", [
+    ("deploy_region: us-east-1\n", {}),                                   # the override wins
+    (MALFORMED_CONFIG, {}),                                               # and the file is not read
+    ("deploy_region: us-east-1\n", {"no_pyyaml": True}),                  # nor is PyYAML needed
+])
+def test_setup_targets_the_region_given_explicitly(pipeline, config, extra):
+    (pipeline.tmp / "checkout/config.yaml").write_text(config)
+    env = {"DEPLOY_REGION": "eu-west-1"}
+    if extra.get("no_pyyaml"):
+        env.update(_without_pyyaml(pipeline.tmp))
+    completed, calls, updated = pipeline.run("--scope", "accounts", "--accounts", TARGET_A, extra_env=env)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    aws_calls = [c for c in calls if c["kind"] == "aws"]
+    assert aws_calls and {c["region"] for c in aws_calls} == {"eu-west-1"}
+    for call in calls:
+        if "--region" in call["args"]:
+            assert call["args"][call["args"].index("--region") + 1] == "eu-west-1", call
+    rollout = next(c["args"] for c in calls if c["kind"] == "rollout")
+    assert rollout[rollout.index("--region") + 1] == "eu-west-1"
+    assert updated["MONITORED_ACCOUNTS_IDS"] == TARGET_A
+
+
+def test_setup_reads_the_region_from_a_valid_config(pipeline):
+    (pipeline.tmp / "checkout/config.yaml").write_text("deploy_region:\n  eu-west-1\n")
+    completed, calls, _ = pipeline.run("--scope", "accounts", "--accounts", TARGET_A)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert {c["region"] for c in calls if c["kind"] == "aws"} == {"eu-west-1"}

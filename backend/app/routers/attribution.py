@@ -29,7 +29,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from .. import db, proxy_quota
+from .. import cost_alloc, db, proxy_quota
+from ..filters import FilterSet, parse_filters
 from ..auth import is_admin
 from ..burndown import output_burndown_rate
 
@@ -1049,119 +1050,141 @@ async def xtab_breakdown(
 
 
 # --- attribute-filtered COST ------------------------------------------------
-# Cost Explorer (f_daily_cost) has no attribute dimension, so an attribute
-# filter can't slice it. But spend is derived from token volumes, and the
-# per-attribute token breakdown IS available (f_daily_tagged for invocation_logs,
-# f_proxy_dim_hourly for proxy). So we recompute cost = input×in_price +
-# output×out_price per model, priced by provider — the same basis the cost
-# routers use for the derived-cost path — filtered to the selected attribute.
-def _price(model_id: str):
-    from .model_insights import BEDROCK_PRICING, _provider_of
-    return BEDROCK_PRICING.get(_provider_of(model_id), {"input": 0.50, "output": 1.50})
+# Cost Explorer (f_daily_cost) has no attribute dimension, so spend cannot be
+# filtered by attribute. What the tab shows for an attribute is the SAME
+# allocated selection the Cost tab shows without it (window, accounts, endpoint,
+# provider), divided at the grain it was allocated: each model's dollars for an
+# account, day and endpoint go to the usage of that model there that carries the
+# attribute. The rule lives in cost_alloc.share_by_attribute.
+#
+# These handlers used to multiply the whole Cost Explorer total by one token
+# fraction. That had four faults:
+#   * it ignored which service billed the dollars, so a Claude charge was shared
+#     onto tagged Nova usage and showed as Amazon spend in the headline while the
+#     account table, which uses the allocation, showed none;
+#   * it read its own window (`current_date - days`, and never a custom range),
+#     so the values of one attribute could add up to more than the bill;
+#   * it matched a provider only on Bedrock-shaped model ids, so Claude usage a
+#     proxy reported as "claude-sonnet-4-5" was under no provider;
+#   * it gave the usage that carries the attribute the whole bill, however small
+#     a part of the traffic that usage was.
 
 
-def _weight(in_tok: int, out_tok: int, mid: str) -> float:
-    p = _price(mid)
-    return (in_tok / 1_000_000) * p["input"] + (out_tok / 1_000_000) * p["output"]
-
-
-async def _ce_total(days: int, accounts=None) -> float:
-    """The REAL Cost Explorer total for the window (f_daily_cost). This is the
-    invoice figure the per-attribute slices must sum back to.
-
-    Scoped by account when the top bar is scoped (audit T06): an account-scoped
-    view previously multiplied a fleet-wide invoice by an account-scoped
-    fraction, which is not a figure that means anything.
-    """
-    sql = ("SELECT COALESCE(SUM(total_cost),0)::numeric AS t FROM f_daily_cost "
-           "WHERE event_date >= current_date - $1::int")
-    params: list = [days]
+def _cost_filters(days, start, end, endpoint, provider, accounts) -> FilterSet:
+    """The selection exactly as the native Cost routes parse it."""
     accts, _ = _scope_lists(accounts, None)
-    if accts:
-        params.append(accts)
-        sql += f" AND accountId = ANY(${len(params)}::text[])"
-    row = await db.fetchrow(sql, *params)
-    return float(row["t"] or 0)
+    return parse_filters(days=days, start=start, end=end, provider=provider, region="all",
+                         accounts=",".join(accts) or None, traffic_type="all",
+                         tag_filter=None, endpoint=endpoint)
 
 
-async def _attr_cost_fraction(days, dim_key, dim_value, endpoint) -> tuple[float, dict]:
-    """Return (fraction, per_model_fraction) for the selected attribute slice.
+def _cost_plan(dim_filter, dim_key: str, dim_value, days: int) -> dict:
+    """Spend is divided by ONE attribute. Cost Explorer has no per-request grain,
+    so a conjunction cannot be honoured; say which filter was dropped."""
+    plan = dim_filter_plan(dim_filter, dim_key, dim_value, days)
+    if plan["mode"] != "raw_events":
+        return plan
+    keys = [k for k in plan["selection"] if plan["selection"][k]]
+    primary = keys[0]
+    return {**plan, "mode": "hourly", "conjunctive": False, "partial": True,
+            "selection": {primary: plan["selection"][primary]},
+            "dropped_filters": [f"{k}={','.join(plan['selection'][k])}"
+                                for k in keys if k != primary],
+            "reason": ("Cost Explorer has no per-request grain, so spend can be "
+                       "attributed to one attribute at a time.")}
 
-    fraction = selected slice's token-cost weight ÷ token-cost weight across ALL
-    values of dim_key. Multiplying the real CE total by this fraction makes the
-    per-value slices sum EXACTLY to the CE total (prod+staging+dev = $809K), which
-    is what a cost-attribution view must do. per_model_fraction maps modelId →
-    that model's fraction-of-CE within the slice (for the daily stacked chart)."""
+
+async def _attribute_usage(f: FilterSet, key: str, vals, region: str | None):
+    """Usage that carries the attribute `key`, and the part with the chosen values.
+
+    Returns (all values, the chosen values, the chosen values in the chosen
+    Region); the last two are the first when nothing narrows them. Rows of
+    event_date, accountId, endpoint, modelId, in_tok, out_tok over the
+    selection's window and accounts, AWS-billed endpoints only: these dollars are
+    the AWS invoice, and calls made straight to a provider never appear on it
+    (audit T07). The endpoint and provider selection is not applied here. The
+    allocation already carries it, and the denominator has to be every row a
+    pool of dollars could belong to.
+
+    A Region narrows the chosen part only. Cost Explorer dollars carry no Region
+    this view can use, so it is treated as one more restriction on the slice.
+    """
     inv = await _effective_source() == "invocation_logs"
     if inv:
+        # f_daily_tagged is bedrock-runtime only and has no endpoint column.
         table, in_c, out_c = "f_daily_tagged", "total_input_tokens", "total_output_tokens"
-        key_col = "tag_key"
-        base_where = f"{key_col} = $2 AND event_date >= current_date - $1::int"
-        base_params = [days, dim_key]
+        key_col, val_col = "tag_key", "tag_value"
+        select_ep, group_ep = "'runtime'::text", ""
     else:
         table, in_c, out_c = "f_proxy_dim_hourly", "input_tokens", "output_tokens"
-        key_col = "dim_key"
-        base_where = f"{key_col} = $2 AND event_date >= current_date - $1::int"
-        base_params = [days, dim_key]
-        # Audit T07: this fraction multiplies the AWS Cost Explorer total, so it
-        # must be computed over AWS-BILLED traffic only. The proxy stream also
-        # carries anthropic-api / openai-api calls, which the provider bills
-        # directly and which never appear in Cost Explorer - on the demo dataset
-        # that is 29.7% of proxy requests. Including them handed roughly 30% of
-        # the AWS invoice to traffic AWS did not charge for, and understated
-        # every Bedrock slice by the same amount.
-        base_params.append(list(AWS_BILLED_ENDPOINTS))
-        base_where += f" AND endpoint = ANY(${len(base_params)}::text[])"
-    # Denominator: weight across ALL values of this key (the whole attributed pie).
-    denom_rows = await db.fetch(
-        f"SELECT modelId, SUM({in_c})::BIGINT i, SUM({out_c})::BIGINT o "
-        f"FROM {table} WHERE {base_where} GROUP BY modelId", *base_params)
-    denom = sum(_weight(int(r["i"] or 0), int(r["o"] or 0),
-                        r["modelid"] if "modelid" in r else r["modelId"]) for r in denom_rows)
-    # Numerator: weight for the selected value(s), per model.
-    vals = [v for v in (dim_value or []) if v and v != "all"]
-    val_col = "tag_value" if inv else "dim_value"
-    num_where = base_where
-    num_params = list(base_params)
-    if vals:
-        num_params.append(vals)
-        num_where += f" AND {val_col} = ANY(${len(num_params)}::text[])"
-    num_rows = await db.fetch(
-        f"SELECT modelId, SUM({in_c})::BIGINT i, SUM({out_c})::BIGINT o "
-        f"FROM {table} WHERE {num_where} GROUP BY modelId", *num_params)
-    per_model_w = {}
-    num = 0.0
-    for r in num_rows:
-        mid = r["modelid"] if "modelid" in r else r["modelId"]
-        wv = _weight(int(r["i"] or 0), int(r["o"] or 0), mid)
-        per_model_w[mid] = per_model_w.get(mid, 0.0) + wv
-        num += wv
-    if denom <= 0:
-        return 0.0, {}
-    frac = num / denom
-    per_model_frac = {mid: (w / denom) for mid, w in per_model_w.items()}
-    return frac, per_model_frac
+        key_col, val_col = "dim_key", "dim_value"
+        select_ep, group_ep = "endpoint", ", endpoint"
+    where = [f"{key_col} = $1", "event_date BETWEEN $2::date AND $3::date"]
+    params: list = [key, f.start, f.end]
+    if not inv:
+        params.append(list(AWS_BILLED_ENDPOINTS))
+        where.append(f"endpoint = ANY(${len(params)}::text[])")
+    if f.accounts:
+        params.append(list(f.accounts))
+        where.append(f"accountId = ANY(${len(params)}::text[])")
+
+    async def run(extra_where: list[str], extra_params: list) -> list[dict]:
+        rows = await db.fetch(
+            f"SELECT event_date, accountId, {select_ep} AS endpoint, modelId, "
+            f"SUM({in_c})::BIGINT AS in_tok, SUM({out_c})::BIGINT AS out_tok "
+            f"FROM {table} WHERE {' AND '.join(where + extra_where)} "
+            f"GROUP BY event_date, accountId, modelId{group_ep}",
+            *params, *extra_params)
+        return [dict(r) for r in rows]
+
+    all_rows = await run([], [])
+    values = [v for v in (vals or []) if v and v != "all"]
+    value_rows = all_rows
+    if values:
+        value_rows = await run([f"{val_col} = ANY(${len(params) + 1}::text[])"], [values])
+    _, reg = _scope_lists(None, region)
+    slice_rows = value_rows
+    if reg:
+        extra_where, extra_params = [], []
+        if values:
+            extra_params.append(values)
+            extra_where.append(f"{val_col} = ANY(${len(params) + len(extra_params)}::text[])")
+        extra_params.append(reg)
+        extra_where.append(f"region = ${len(params) + len(extra_params)}")
+        slice_rows = await run(extra_where, extra_params)
+    return all_rows, value_rows, slice_rows
 
 
-async def _direct_provider_share(days: int, dim_key: str, dim_value,
-                                 accounts=None) -> dict:
+def _slice_counts(share) -> tuple[int | None, int]:
+    """Accounts and models behind the headline: the accounts whose dollars the
+    slice drew on and the models it is shown for.
+
+    The account count is None when the slice drew only on usage that reports no
+    account (a proxy need not send one). That is "not known"; the placeholder
+    stored for it used to be counted as one account."""
+    models = sum(1 for v in share.by_model.values() if abs(v) > 0)
+    if not share.accounts and share.anonymous_usage:
+        return None, models
+    return len(share.accounts), models
+
+
+async def _direct_provider_share(f: FilterSet, dim_key: str, dim_value) -> dict:
     """How much of the selected slice went straight to a provider rather than
     through Bedrock. That spend is real but AWS does not bill it, so it is
     reported separately instead of being folded into the Cost Explorer figure
-    (audit T07)."""
+    (audit T07). Same window and accounts as the figure it sits beside."""
     if await _effective_source() == "invocation_logs":
         # Invocation logs only exist for Bedrock calls, so there is nothing to
         # separate out.
         return {"direct_provider_tokens": 0, "aws_billed_tokens": 0,
                 "direct_provider_pct": 0.0, "endpoints": []}
-    where = "dim_key = $2 AND event_date >= current_date - $1::int"
-    params: list = [days, dim_key]
+    where = "dim_key = $1 AND event_date BETWEEN $2::date AND $3::date"
+    params: list = [dim_key, f.start, f.end]
     vals = [v for v in (dim_value or []) if v and v != "all"]
     if vals:
         params.append(vals); where += f" AND dim_value = ANY(${len(params)}::text[])"
-    accts, _ = _scope_lists(accounts, None)
-    if accts:
-        params.append(accts); where += f" AND accountId = ANY(${len(params)}::text[])"
+    if f.accounts:
+        params.append(list(f.accounts)); where += f" AND accountId = ANY(${len(params)}::text[])"
     rows = await db.fetch(
         f"SELECT endpoint, SUM(input_tokens + output_tokens)::BIGINT AS tok "
         f"FROM f_proxy_dim_hourly WHERE {where} GROUP BY endpoint", *params)
@@ -1184,9 +1207,33 @@ async def _direct_provider_share(days: int, dim_key: str, dim_value,
     }
 
 
+async def _attribute_cost(days, start, end, endpoint, provider, accounts, region,
+                          dim_filter, dim_key, dim_value):
+    """The one calculation behind the attribute-filtered headline and chart.
+
+    Returns (f, plan, key, vals, alloc, share, other_regions): `share` is the
+    chosen values (in the chosen Region), `other_regions` the dollars of the same
+    values outside that Region, so a Region never leaves part of the selection
+    unaccounted for."""
+    f = _cost_filters(days, start, end, endpoint, provider, accounts)
+    window_days = (f.end - f.start).days + 1
+    plan = _cost_plan(dim_filter, dim_key, dim_value, window_days)
+    key = _plan_key(plan, dim_key)
+    vals = _plan_values(plan, dim_key)
+    alloc = await cost_alloc.allocate(f)
+    all_rows, value_rows, slice_rows = await _attribute_usage(f, key, vals, region)
+    share = cost_alloc.share_by_attribute(alloc, all_rows, slice_rows)
+    other_regions = 0.0
+    if slice_rows is not value_rows:
+        other_regions = cost_alloc.share_by_attribute(alloc, all_rows, value_rows).total - share.total
+    return f, plan, key, vals, alloc, share, other_regions
+
+
 @router.get("/attribution/xtab/cost-summary")
 async def xtab_cost_summary(
-    days: int = Query(14, ge=1, le=90),
+    days: int = Query(7, ge=1, le=365),
+    start: str | None = Query(None, description="YYYY-MM-DD"),
+    end: str | None = Query(None, description="YYYY-MM-DD"),
     endpoint: str = Query("all"),
     dim_key: str = Query(_DEFAULT_DIM),
     dim_value: list[str] | None = Query(None),
@@ -1194,55 +1241,55 @@ async def xtab_cost_summary(
     accounts: list[str] | None = Query(None),
     region: str = Query("all"),
     # Every attribute the user selected, as "key:value". More than one distinct
-    # key means the selection is a conjunction, which the hourly fan-out cannot
-    # express; see _dim_filter_plan.
+    # key means the selection is a conjunction, which cost cannot express; see
+    # _cost_plan.
     dim_filter: list[str] | None = Query(None),
+    provider: str = Query("all"),
 ):
-    """Total-spend KPI, attribute-filtered as a SHARE of the real CE total.
-    cost = CE_total × (slice token-cost weight ÷ all-values weight), so the per-
-    value slices sum back to the invoice total. Active accounts/services are the
-    distinct counts within the filtered slice (so the KPI tiles aren't zero)."""
-    plan = dim_filter_plan(dim_filter, dim_key, dim_value, days)
-    # Cost is allocated from Cost Explorer, which has no per-request grain, so a
-    # conjunction cannot be honoured here at all. Mark it rather than implying it.
-    if plan["mode"] == "raw_events":
-        keys = [k for k in plan["selection"] if plan["selection"][k]]
-        primary = keys[0]
-        plan = {**plan, "mode": "hourly", "conjunctive": False, "partial": True,
-                "selection": {primary: plan["selection"][primary]},
-                "dropped_filters": [f"{k}={','.join(plan['selection'][k])}"
-                                    for k in keys if k != primary],
-                "reason": ("Cost Explorer has no per-request grain, so spend can be "
-                           "attributed to one attribute at a time.")}
-    key = _plan_key(plan, dim_key)
-    vals = _plan_values(plan, dim_key)
-    ce = await _ce_total(days, accounts)
-    frac, _ = await _attr_cost_fraction(days, key, vals, endpoint)
-    total = round(ce * frac, 2)
+    """Total-spend KPI for an attribute selection: the selection's allocated
+    dollars divided among the attribute's values. The values of one attribute
+    plus `not_attributable_cost` add up to `selection_total_cost`, which is the
+    figure the tab shows for the same selection without the attribute. With a
+    Region chosen, `other_regions_cost` is the chosen values' spend elsewhere."""
+    f, plan, key, vals, alloc, share, other_regions = await _attribute_cost(
+        days, start, end, endpoint, provider, accounts, region,
+        dim_filter, dim_key, dim_value)
     # Audit T07: report the portion of this slice that a provider bills directly
     # rather than folding it into an AWS invoice figure.
-    direct = await _direct_provider_share(days, key, vals, accounts)
-    # Distinct accounts + models ("services") in the filtered slice, so the
-    # Active accounts / Active services KPI tiles reflect the filter instead of 0.
-    inv = await _effective_source() == "invocation_logs"
-    if inv:
-        w, params = _tagged_where(days, key, vals, accounts, region)
-        table = "f_daily_tagged"
-    else:
-        w, params = _proxy_where(days, key, vals, endpoint,
-                                 accounts=accounts, region=region)
-        table = "f_proxy_dim_hourly"
-    cnt = await db.fetchrow(
-        f"SELECT COUNT(DISTINCT accountId)::INT AS accts, "
-        f"COUNT(DISTINCT modelId)::INT AS models FROM {table} WHERE {w}", *params)
+    direct = await _direct_provider_share(f, key, vals)
+    accts, models = _slice_counts(share)
     out = {
-        "total_cost": total, "currency": "USD",
-        "unique_accounts": int(cnt["accts"] or 0),
-        "unique_services": int(cnt["models"] or 0),
+        "total_cost": round(share.total, 2), "currency": share.currency,
+        "unique_accounts": accts,
+        "unique_services": models,
         "previous_total_cost": 0.0,
-        "by_endpoint": {"runtime": total, "mantle": 0.0, "allocated": True},
-        "window": {"days": days},
+        "by_endpoint": {**{k: round(v, 6) for k, v in share.by_endpoint.items()},
+                        "allocated": True, "basis": share.basis},
+        "by_provider": {k: round(v, 6) for k, v in share.by_provider.items()},
+        "window": {"start": f.start.isoformat(), "end": f.end.isoformat(),
+                   "days": (f.end - f.start).days + 1},
         "attribute_filtered": True,
+        "allocation_basis": share.basis,
+        "selection": {"endpoint": f.endpoint, "provider": f.provider, "allocated": True},
+        # The same selection without the attribute, and the part of it that no
+        # value of this attribute can claim.
+        "selection_total_cost": round(share.selection_total, 2),
+        # Every value of the attribute, in every Region.
+        "attributable_cost": round(share.attributable, 2),
+        "other_regions_cost": round(other_regions, 2),
+        "not_attributable_cost": round(share.not_attributable, 2),
+        # Usage carrying the attribute whose model name is not a model used in
+        # this window and these accounts on any day, largest first. It does not
+        # depend on the endpoint or provider selection.
+        "unmatched_usage_models": [name for name, _ in sorted(
+            share.unmatched_models.items(), key=lambda kv: (-kv[1], kv[0]))][:10],
+        "not_attributable_by_provider": [
+            {"provider": k, "total_cost": round(v, 2)}
+            for k, v in sorted(share.not_attributable_by_provider.items(), key=lambda kv: -kv[1])
+            if abs(v) >= 0.005],
+        "accounts_identified": bool(share.accounts) or not share.anonymous_usage,
+        "scope_total_all_endpoints": round(alloc.scope_total, 2),
+        "scope_has_billing": alloc.billed_rows > 0,
         # This figure is a share of the AWS invoice, so it covers Bedrock traffic
         # only. Anything the provider billed directly is reported alongside it.
         "cost_scope": "aws_cost_explorer_bedrock_only",
@@ -1254,63 +1301,28 @@ async def xtab_cost_summary(
 
 @router.get("/attribution/xtab/cost-by-model")
 async def xtab_cost_by_model(
-    days: int = Query(14, ge=1, le=90),
+    days: int = Query(7, ge=1, le=365),
+    start: str | None = Query(None, description="YYYY-MM-DD"),
+    end: str | None = Query(None, description="YYYY-MM-DD"),
     endpoint: str = Query("all"),
     dim_key: str = Query(_DEFAULT_DIM),
     dim_value: list[str] | None = Query(None),
     # Audit T06: these were sent by the frontend and silently ignored.
     accounts: list[str] | None = Query(None),
     region: str = Query("all"),
-    # Every attribute the user selected, as "key:value". More than one distinct
-    # key means the selection is a conjunction, which the hourly fan-out cannot
-    # express; see _dim_filter_plan.
     dim_filter: list[str] | None = Query(None),
+    provider: str = Query("all"),
 ):
-    """Daily per-model spend (cost stacked chart), attribute-filtered as a share
-    of the real CE total. Distributes CE_total across (day, model) in proportion
-    to the slice's per-(day,model) token-cost weight, so the chart totals match
-    the filtered KPI and the slices sum to the invoice."""
-    inv = await _effective_source() == "invocation_logs"
-    plan = dim_filter_plan(dim_filter, dim_key, dim_value, days)
-    key = _plan_key(plan, dim_key)
-    vals = _plan_values(plan, dim_key)
-    if inv:
-        w, params = _tagged_where(days, key, vals, accounts, region)
-        in_c, out_c, table = "total_input_tokens", "total_output_tokens", "f_daily_tagged"
-    else:
-        # Audit T07: these dollars come from the AWS invoice, so only AWS-billed
-        # endpoints may receive a share. Direct-provider calls are excluded here
-        # and reported by /cost-summary's `direct_provider_traffic` instead of
-        # silently absorbing part of the Bedrock bill.
-        ep = endpoint if endpoint in AWS_BILLED_ENDPOINTS else "all"
-        w, params = _proxy_where(days, key, vals, ep,
-                                 accounts=accounts, region=region)
-        if ep == "all":
-            params.append(list(AWS_BILLED_ENDPOINTS))
-            w += f" AND endpoint = ANY(${len(params)}::text[])"
-        in_c, out_c, table = "input_tokens", "output_tokens", "f_proxy_dim_hourly"
-    rows = await db.fetch(
-        f"SELECT event_date, modelId, SUM({in_c})::BIGINT AS in_tok, "
-        f"SUM({out_c})::BIGINT AS out_tok FROM {table} WHERE {w} "
-        f"GROUP BY event_date, modelId ORDER BY event_date", *params)
-    # weight per (day, model), and the slice's total weight
-    weighted = []
-    slice_w = 0.0
-    for r in rows:
-        mid = r["modelid"] if "modelid" in r else r["modelId"]
-        wv = _weight(int(r["in_tok"] or 0), int(r["out_tok"] or 0), mid)
-        if wv <= 0:
-            continue
-        weighted.append((r["event_date"], mid, wv))
-        slice_w += wv
-    if slice_w <= 0:
-        return []
-    # Scale to the slice's share of the real CE total, then split by weight.
-    ce = await _ce_total(days, accounts)
-    frac, _ = await _attr_cost_fraction(days, key, vals, endpoint)
-    slice_dollars = ce * frac
-    out = []
-    for ev, mid, wv in weighted:
-        out.append({"event_date": ev.isoformat(), "model_label": mid,
-                    "total_cost": round(slice_dollars * (wv / slice_w), 4), "derived": True})
-    return out
+    """Daily per-model spend for an attribute selection. Rows are the same
+    calculation as /attribution/xtab/cost-summary, on the day the dollars were
+    billed, so the chart adds up to the headline."""
+    *_, share, _other = await _attribute_cost(
+        days, start, end, endpoint, provider, accounts, region,
+        dim_filter, dim_key, dim_value)
+    # Every row is kept, however small: dropping sub-cent rows left a chart that
+    # did not add up to the headline when a slice was spread over many models.
+    return [{"event_date": d.isoformat(), "model_label": mid,
+             "total_cost": round(amount, 8), "derived": True}
+            for (d, mid), amount in sorted(share.by_date_model.items(),
+                                           key=lambda kv: (kv[0][0], kv[0][1]))
+            if amount != 0]

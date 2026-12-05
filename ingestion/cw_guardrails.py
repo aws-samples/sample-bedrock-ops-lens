@@ -33,6 +33,7 @@ import boto3
 from botocore.config import Config
 
 from .accounts import metric_window, _add_common_args, discover_accounts, session_for
+from .outcomes import note_metric_status, require_metric_data
 
 DEFAULT_DB_URL = os.environ.get(
     "DATABASE_URL",
@@ -91,6 +92,7 @@ def _discover(cw) -> list[tuple[str, dict]]:
 
 def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    statuses: dict[str, str] = {}
     CHUNK = 500
     for i in range(0, len(queries), CHUNK):
         batch = queries[i:i + CHUNK]
@@ -104,12 +106,17 @@ def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) ->
                 kwargs["NextToken"] = next_token
             resp = cw.get_metric_data(**kwargs)
             for r in resp["MetricDataResults"]:
+                note_metric_status(statuses, r)
                 cur = out.setdefault(r["Id"], {"timestamps": [], "values": []})
-                cur["timestamps"].extend(r["Timestamps"])
-                cur["values"].extend(r["Values"])
+                cur["timestamps"].extend(r.get("Timestamps", []))
+                cur["values"].extend(r.get("Values", []))
             next_token = resp.get("NextToken")
             if not next_token:
                 break
+    # A Forbidden or failed query returns no datapoints and raises nothing. One
+    # stored row combines three metrics, so writing a partly answered target
+    # would replace real counts with zeros.
+    require_metric_data(statuses, [q["Id"] for q in queries])
     return out
 
 
@@ -201,6 +208,10 @@ async def main() -> int:
             regions = load_config().resolved_regions()
         except Exception:
             regions = ["us-east-1"]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     # Hour/midnight-aligned window — CloudWatch buckets align to StartTime, so an
     # unaligned start mislabels every hourly and daily bucket. See
@@ -209,6 +220,9 @@ async def main() -> int:
 
     conn = await asyncpg.connect(args.db_url)
     total = 0
+    # A skipped account or a denied Region is a failure of this run, not a note
+    # in the log: returning 0 here reported full coverage after collecting none.
+    failures: list[tuple[str, str, str]] = []
     try:
         await _ensure_guardrails_table(conn)
         for monitored in accts:
@@ -218,6 +232,7 @@ async def main() -> int:
                                       external_id=args.external_id)
             except Exception as e:
                 print(f"  [{acct}] SKIP — sts:AssumeRole failed: {e}")
+                failures.append((acct, "*", f"sts:AssumeRole failed: {type(e).__name__}"))
                 continue
             for region in regions:
                 try:
@@ -225,8 +240,14 @@ async def main() -> int:
                                                    session, start, end)
                 except Exception as e:
                     print(f"  [{acct}/{region}] ERROR: {type(e).__name__}: {e}")
+                    failures.append((acct, region, type(e).__name__))
     finally:
         await conn.close()
+    from .outcomes import failed_pairs, record_coverage
+    record_coverage("cw_guardrails", len(accts) * len(regions), failed_pairs(failures, len(regions)))
+    if failures:
+        print(f"DONE with {len(failures)} failure(s); {total} guardrails rows.")
+        return 1
     print(f"DONE. {total} guardrails rows.")
     return 0
 

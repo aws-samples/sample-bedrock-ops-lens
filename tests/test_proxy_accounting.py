@@ -247,8 +247,10 @@ def test_cost_summary_declares_its_scope_and_separates_direct_traffic():
 def test_cost_fraction_excludes_direct_provider_endpoints():
     src = (ROOT / "backend/app/routers/attribution.py").read_text()
     assert "AWS_BILLED_ENDPOINTS" in src
-    assert 'base_where += f" AND endpoint = ANY(${len(base_params)}::text[])"' in src, (
-        "the CE fraction must be computed over AWS-billed endpoints only")
+    usage = src.split("async def _attribute_usage(", 1)[1].split("\nasync def ", 1)[0]
+    assert "params.append(list(AWS_BILLED_ENDPOINTS))" in usage, (
+        "invoice dollars must be divided over AWS-billed endpoints only")
+    assert 'where.append(f"endpoint = ANY(${len(params)}::text[])")' in usage
 
 
 # --------------------------------------------------------------------------- #

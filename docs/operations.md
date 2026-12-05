@@ -21,15 +21,19 @@ aws lambda invoke \
   /tmp/bedrock-ops-lens-ingest.json
 ```
 
-A `config_problems` entry in the response lists Region settings that cannot work
-as written, with the correction. Inspect both the invocation metadata and the
-JSON response in the output file.
+A `config_problems` entry in the response lists settings that cannot work as
+written, with the correction; such a run is reported as `partial` even when
+every module returned 0. `config_warnings` lists settings that are ignored.
+CloudWatch collectors also report `pairs_attempted` and `pairs_failed`, the
+account/Region pairs they set out to collect and how many failed. Inspect both
+the invocation metadata and the JSON response in the output file.
 A successful API invocation alone does not establish that every ingestion
 module succeeded. Check `FunctionError`, the overall status, each module's
 return code, and logs for each expected account and Region.
 
 An explicit `incomplete_reason: time_budget` from invocation logs means completed
-objects were recorded and remaining work can resume. Other nonzero return codes
+objects were recorded and remaining work can resume on the next run, within that
+run's lookback window. Work older than the window needs a wider backfill. Other nonzero return codes
 remain failures. Use the [runtime verification guidance](manual-multi-account-setup.md#5-verify-the-runtime-path-and-maintain-access)
 for cross-account collection.
 

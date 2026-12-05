@@ -26,7 +26,7 @@ import sys
 import time
 import traceback
 
-from .outcomes import IngestOutcome
+from .outcomes import IngestOutcome, take_coverage
 
 
 # ------------------------------------------------------------------ helpers
@@ -61,6 +61,7 @@ async def _run_module(name: str, coro_factory) -> dict:
         elapsed = time.monotonic() - t0
         print(f"========== [{name}] done in {elapsed:.1f}s rc={rc} ==========")
         result = {"module": name, "rc": rc, "elapsed_s": round(elapsed, 1)}
+        result.update(take_coverage(name))
         # Only the explicit return value marks a resumable stop. Other modules
         # return plain 2 on failure, and argparse raises SystemExit(2).
         if rc is IngestOutcome.TIME_BUDGET_EXHAUSTED:
@@ -422,19 +423,22 @@ async def _apply_migrations() -> dict:
     return {"migrations": out, "status": "ok"}
 
 
-def _config_notes() -> list[str]:
-    """Region settings that cannot work as written, for the log and the result.
+def _config_notes() -> tuple[list[str], list[str]]:
+    """(errors, warnings) for settings that cannot work as written.
 
-    Reported, never fatal: a Region list that cannot be reached must not also
-    stop Cost Explorer ingestion, which does not use it. deploy.sh rejects these
-    before deploying; this covers a running stack and hand-set overrides.
+    Never fatal on their own: a Region list that cannot be reached must not also
+    stop Cost Explorer ingestion, which does not use it. But an error means the
+    run did not have the coverage it was configured for, so the handler reports
+    the run as partial rather than ok. deploy.sh rejects these before deploying;
+    this covers a running stack and hand-set overrides.
     """
     try:
         from .config import config_problems, load_config
-        errors, warnings = config_problems(load_config())
-        return errors + warnings
+        return config_problems(load_config())
     except Exception as e:  # noqa: BLE001 — diagnostics must not break ingestion
-        return [f"configuration could not be read: {type(e).__name__}: {e}"]
+        # A failure of the CHECK is a warning, not a verdict on the run: the
+        # collectors report their own failures if the configuration is unusable.
+        return [], [f"configuration could not be checked: {type(e).__name__}: {e}"]
 
 
 # ------------------------------------------------------------------ handler
@@ -481,13 +485,17 @@ def handler(event, context):
 
     print(f"[ingester] event={json.dumps(event)[:300]}  only={only}  days={days}"
           f"  logs_budget_s={logs_budget_s}")
-    config_notes = _config_notes()
-    for note in config_notes:
-        print(f"[ingester] CONFIG: {note}", flush=True)
+    config_errors, config_warnings = _config_notes()
+    for note in config_errors:
+        print(f"[ingester] CONFIG ERROR: {note}", flush=True)
+    for note in config_warnings:
+        print(f"[ingester] CONFIG WARNING: {note}", flush=True)
     result = asyncio.run(_orchestrate(only=only, days=days,
                                       logs_budget_s=logs_budget_s))
-    if config_notes:
-        result["config_problems"] = config_notes
+    if config_errors:
+        result["config_problems"] = config_errors
+    if config_warnings:
+        result["config_warnings"] = config_warnings
 
     # A budget stop is resumable, but does not mean ingestion is complete.
     # Errors take precedence when a run contains both outcomes.
@@ -497,8 +505,15 @@ def handler(event, context):
         if r.get("rc") == 2 and r.get("incomplete_reason") == "time_budget"
     ]
     failed = [r for r in runs if r.get("rc") not in (0, None) and r not in incomplete]
+    # A collector that set out to cover account/Region pairs and covered none
+    # did not complete, whatever its return code says.
+    # Pairs a collector does not apply to (a Region the service is not in) are
+    # skipped, which is not the same as having nothing configured to collect.
+    uncovered = [r for r in runs if r.get("pairs_attempted") == 0
+                 and not r.get("pairs_skipped") and r not in failed]
     result["status"] = (
-        "partial" if failed or (not runs and result.get("skipped_reason") != "empty_ou_scope")
+        "partial" if failed or uncovered or config_errors
+        or (not runs and result.get("skipped_reason") != "empty_ou_scope")
         else "incomplete" if incomplete else "ok"
     )
     result["failed_count"] = len(failed)

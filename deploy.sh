@@ -59,9 +59,9 @@ fi
 # so a value that cannot work (a Region written as text, a Region name used as a
 # preset) used to surface only after a full deployment, as a dashboard showing
 # billed spend with no usage. Teardown is exempt: a broken file must not stop it.
+CONFIG_PY="$ROOT/.venv/bin/python"
+[[ -x "$CONFIG_PY" ]] || CONFIG_PY="python3"
 if [[ "$ACTION" != "destroy" ]]; then
-    CONFIG_PY="$ROOT/.venv/bin/python"
-    [[ -x "$CONFIG_PY" ]] || CONFIG_PY="python3"
     "$CONFIG_PY" "$ROOT/scripts/check-config.py" "$ROOT/config.yaml" || exit 2
 fi
 
@@ -72,13 +72,14 @@ fi
 # Deliberately ignore AWS_REGION / AWS_DEFAULT_REGION from the user's shell —
 # leftover values there are exactly the kind of footgun a deploy script
 # must not silently honour.
+# The config value is read by ONE parser (scripts/deploy-region.py), the same
+# value the validator and the Lambda image see. A grep/awk line here read only a
+# value on the same line as the key, so a valid multi-line `deploy_region`
+# validated as one Region and deployed to the us-east-1 fallback.
 if [[ -n "${DEPLOY_REGION:-}" ]]; then
     REGION="$DEPLOY_REGION"
-elif [[ -r "$ROOT/config.yaml" ]]; then
-    REGION="$(grep -E '^deploy_region:' "$ROOT/config.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'" | head -1)"
-    REGION="${REGION:-us-east-1}"
 else
-    REGION="us-east-1"
+    REGION="$("$CONFIG_PY" "$ROOT/scripts/deploy-region.py" "$ROOT/config.yaml")" || exit 2
 fi
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 export AWS_REGION="$REGION"
@@ -981,28 +982,35 @@ done
 INGESTER_NAME="${MAIN_STACK}-ingester"
 INGEST_STATE="skipped"
 INGEST_SUMMARY="not run (SKIP_INITIAL_INGEST is set)"
+INGEST_HINT="none"
 if [[ -z "${SKIP_INITIAL_INGEST:-}" ]]; then
     echo "[8/8] initial ingest run..."
     INGEST_OUT="$(mktemp -t bol-ingest.XXXXXX)"
     INGEST_META="$(mktemp -t bol-ingest-meta.XXXXXX)"
+    INGEST_ERR="$(mktemp -t bol-ingest-err.XXXXXX)"
     INGEST_VERDICT="$(mktemp -t bol-ingest-verdict.XXXXXX)"
+    # --output json: the operator's CLI may default to text or table, which made
+    # the invocation metadata unreadable and turned a function error into
+    # "unknown". stderr is kept apart so a CLI warning cannot corrupt it either.
     set +e
     aws lambda invoke \
         --function-name "$INGESTER_NAME" \
         --invocation-type RequestResponse \
         --cli-read-timeout 900 \
         --region "$REGION" \
-        "$INGEST_OUT" >"$INGEST_META" 2>&1
+        --output json \
+        "$INGEST_OUT" >"$INGEST_META" 2>"$INGEST_ERR"
     INGEST_RC=$?
     set -e
     echo "    module results:"
     "$ER_PY" "$ROOT/scripts/ingest-status.py" --invoke-rc "$INGEST_RC" \
-        --meta "$INGEST_META" --result "$INGEST_OUT" --summary-out "$INGEST_VERDICT" || true
-    { IFS= read -r INGEST_STATE; IFS= read -r INGEST_SUMMARY; } < "$INGEST_VERDICT" || true
+        --meta "$INGEST_META" --result "$INGEST_OUT" --invoke-err "$INGEST_ERR" \
+        --summary-out "$INGEST_VERDICT" || true
+    { IFS= read -r INGEST_STATE; IFS= read -r INGEST_SUMMARY; IFS= read -r INGEST_HINT; } < "$INGEST_VERDICT" || true
     INGEST_STATE="${INGEST_STATE:-unknown}"
     INGEST_SUMMARY="${INGEST_SUMMARY:-returned a result that could not be read}"
     echo "    initial ingestion $INGEST_SUMMARY"
-    rm -f "$INGEST_OUT" "$INGEST_META" "$INGEST_VERDICT"
+    rm -f "$INGEST_OUT" "$INGEST_META" "$INGEST_ERR" "$INGEST_VERDICT"
 else
     echo "[8/8] SKIP_INITIAL_INGEST=1 set — skipping initial ingest"
 fi
@@ -1028,8 +1036,15 @@ case "$INGEST_STATE" in
     *)
         echo "   Ingestion:   ⚠️  initial ingestion $INGEST_SUMMARY"
         echo "                The dashboard will be missing data until this is resolved."
-        echo "                Module output:"
-        echo "                  aws logs tail /aws/lambda/$INGESTER_NAME --since 30m --region $REGION" ;;
+        if [[ "${INGEST_HINT:-logs}" == "invoke" ]]; then
+            # The function never started, so its log has nothing to show.
+            echo "                Fix the invocation, then run a manual ingest:"
+            echo "                  aws lambda invoke --function-name $INGESTER_NAME --region $REGION \\"
+            echo "                    --cli-read-timeout 900 --output json /tmp/lens-ingest.json"
+        else
+            echo "                Module output:"
+            echo "                  aws logs tail /aws/lambda/$INGESTER_NAME --since 30m --region $REGION"
+        fi ;;
 esac
 echo "============================================================================"
 # Tell the operator how to actually GET IN. Without this, a first deploy ends with

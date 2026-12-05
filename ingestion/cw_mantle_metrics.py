@@ -44,6 +44,7 @@ import boto3
 from botocore.config import Config
 
 from .accounts import metric_window, _add_common_args, discover_accounts, session_for
+from .outcomes import note_metric_status, require_metric_data
 
 DEFAULT_DB_URL = os.environ.get(
     "DATABASE_URL",
@@ -207,6 +208,7 @@ def _build_hourly_queries(models: list[str]) -> tuple[list[dict], dict[str, tupl
 def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) -> dict[str, dict]:
     """Run a batch of MetricDataQueries; return id -> {timestamps, values}."""
     out: dict[str, dict] = {}
+    statuses: dict[str, str] = {}
     CHUNK = 500
     for i in range(0, len(queries), CHUNK):
         chunk = queries[i:i + CHUNK]
@@ -219,12 +221,16 @@ def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) ->
             resp = cw.get_metric_data(**kwargs)
             for r in resp.get("MetricDataResults", []):
                 qid = r["Id"]
+                note_metric_status(statuses, r)
                 out.setdefault(qid, {"timestamps": [], "values": []})
                 out[qid]["timestamps"].extend(r.get("Timestamps", []))
                 out[qid]["values"].extend(r.get("Values", []))
             next_token = resp.get("NextToken")
             if not next_token:
                 break
+    # A Forbidden or failed query returns no datapoints and raises nothing; the
+    # upserts REPLACE stored values, so it would be written as zero.
+    require_metric_data(statuses, [q["Id"] for q in queries])
     return out
 
 
@@ -599,9 +605,27 @@ async def main() -> int:
             regions = load_config().resolved_regions()
         except Exception:
             regions = ["us-east-1"]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     print(f"Ingesting Mantle CW metrics: {len(accts)} account(s), regions={regions} "
           f"start={start.date()} end={end.date()}")
+
+    # Mantle is not in every Region. A Region it is not in is skipped, not
+    # collected: counting it reported "1 of 1 collected" for a Region no call was
+    # ever made to.
+    skipped_regions = [r for r in regions if r not in SUPPORTED_REGIONS]
+    regions = [r for r in regions if r in SUPPORTED_REGIONS]
+    if skipped_regions:
+        print(f"  skipping Region(s) without bedrock-mantle: {', '.join(skipped_regions)}")
+    skipped_pairs = len(accts) * len(skipped_regions)
+    if not regions:
+        from .outcomes import record_coverage
+        record_coverage("cw_mantle_metrics", 0, 0, skipped=skipped_pairs)
+        print("Mantle ingest: no monitored Region has bedrock-mantle; nothing to collect.")
+        return 0
 
     conn = await asyncpg.connect(args.db_url)
     failures: list[tuple[str, str, str]] = []
@@ -625,6 +649,9 @@ async def main() -> int:
     finally:
         await conn.close()
 
+    from .outcomes import failed_pairs, record_coverage
+    record_coverage("cw_mantle_metrics", len(accts) * len(regions),
+                    failed_pairs(failures, len(regions)), skipped=skipped_pairs)
     if failures:
         print(f"Mantle ingest: {len(failures)} (account, region) failure(s):", file=sys.stderr)
         for a, r, e in failures:

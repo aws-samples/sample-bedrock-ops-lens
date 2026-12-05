@@ -71,14 +71,20 @@ async def test_edition_service_no_longer_suppresses_consolidated_charges(monkeyp
     """$30 Claude Edition + $70 consolidated 'Amazon Bedrock' = $100.
 
     The old code returned as soon as it found ANY Edition row, so the chart
-    showed $30 under a $100 headline. Both must now be present."""
+    showed $30 under a $100 headline. Both must be present: the $30 on Claude,
+    and the $70 as unattributed spend. Claude is billed by its own service, so
+    with only Claude usage the consolidated charge has no usage behind it;
+    putting it on Claude as well reported $100 of Claude against a $30 bill."""
     _install(monkeypatch,
              [ce(D1, ACCT_A, "Claude Sonnet (Amazon Bedrock Edition)", 30),
               ce(D1, ACCT_A, "Amazon Bedrock", 70)],
              [tok(D1, ACCT_A, "runtime", SONNET, 1_000_000, 100_000)])
     a = await cost_alloc.allocate(_fs())
     assert a.scope_total == pytest.approx(100.0)
-    assert sum(a.by_model.values()) == pytest.approx(100.0)
+    assert a.by_model == {SONNET: pytest.approx(30.0)}
+    assert a.unattributed == pytest.approx(70.0)
+    assert a.unattributed_by_service == {"Amazon Bedrock": pytest.approx(70.0)}
+    assert sum(a.by_model.values()) + a.unattributed == pytest.approx(100.0), "no money may disappear"
     a.check_conserved()
 
 
@@ -199,16 +205,21 @@ async def test_multiple_accounts_are_allocated_independently(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unmatched_edition_service_is_kept_and_marked_derived(monkeypatch):
+async def test_unmatched_edition_service_is_kept_but_not_given_to_another_family(monkeypatch):
     """A per-model CE service whose family matches no observed model is still
-    real money: allocate it across the account-day rather than dropping it."""
+    real money, so it must not be dropped. It must not be shared over the other
+    families either: $40 of Llama next to Sonnet-only usage used to be reported
+    as $40 of Anthropic spend. It is kept as unattributed, with its service name
+    and the provider that name identifies."""
     _install(monkeypatch,
              [ce(D1, ACCT_A, "Llama 3 (Amazon Bedrock Edition)", 40)],
              [tok(D1, ACCT_A, "runtime", SONNET, 1_000_000, 0)])
     a = await cost_alloc.allocate(_fs())
     assert a.scope_total == pytest.approx(40.0)
-    assert sum(a.by_model.values()) == pytest.approx(40.0)
-    assert a.derived is True
+    assert a.by_model == {}
+    assert a.unattributed == pytest.approx(40.0)
+    assert a.unattributed_by_service == {"Llama 3 (Amazon Bedrock Edition)": pytest.approx(40.0)}
+    assert a.by_provider == {"meta": pytest.approx(40.0)}
     a.check_conserved()
 
 

@@ -52,6 +52,8 @@ def _is_selection(f: FilterSet) -> bool:
 def _cost_where(f: FilterSet) -> tuple[str, list]:
     parts = ["event_date BETWEEN $1::date AND $2::date"]
     params: list = [f.start, f.end]
+    if any(name == "accounts" for name, _ in (f.invalid or ())):
+        parts.append("FALSE")                 # an unreadable account filter selects nothing
     if f.accounts:
         parts.append(f"accountId = ANY(${len(params)+1}::text[])")
         params.append(list(f.accounts))
@@ -117,6 +119,12 @@ async def cost_summary(f: FilterSet = Depends(parse_filters)):
     prev_alloc = await cost_alloc.allocate(prev_f)
 
     selection = _is_selection(f)
+    # Billed services and accounts, for the whole scope. A selection reports what
+    # IT drew on instead: a provider with no spend used to show $0 next to the
+    # whole fleet's "2 active accounts", which read as a billing failure.
+    active_accounts = len(alloc.selected_accounts) if selection else int(cur["unique_accounts"] or 0)
+    active_services = len(alloc.selected_services) if selection else int(cur["unique_services"] or 0)
+    top_unattributed = sorted(alloc.unattributed_by_service.items(), key=lambda kv: -kv[1])[:8]
     return {
         "total_cost": round(alloc.selected_total, 6) if selection else total,
         # Exact Cost Explorer dollars for the same window and accounts, before
@@ -125,8 +133,13 @@ async def cost_summary(f: FilterSet = Depends(parse_filters)):
         "selection": {"endpoint": f.endpoint, "provider": f.provider,
                       "allocated": selection},
         "currency": cur["currency"] or "USD",
-        "unique_accounts": int(cur["unique_accounts"] or 0),
-        "unique_services": int(cur["unique_services"] or 0),
+        "unique_accounts": active_accounts,
+        "unique_services": active_services,
+        # True when the window has billing records at all, so the UI can tell a
+        # selection that matched nothing from a window with nothing billed.
+        # Counted from the billed rows, not from the total: a charge and a
+        # credit that sum to zero are still billing.
+        "scope_has_billing": alloc.billed_rows > 0,
         "previous_total_cost": round(prev_alloc.selected_total, 6)
             if selection else float(prev["total_cost"] or 0),
         "unattributed_cost": round(alloc.unattributed, 6),
@@ -134,6 +147,16 @@ async def cost_summary(f: FilterSet = Depends(parse_filters)):
         # Billed dollars with no usage data to attribute them to, for the whole
         # scope. Present on every view so a selection can still say they exist.
         "scope_unattributed_cost": round(alloc.scope_unattributed, 6),
+        # Which billed services those dollars came from, largest first.
+        "unattributed_by_service": [
+            {"service": name, "total_cost": round(amount, 6)} for name, amount in top_unattributed],
+        # Provider split of this endpoint scope, whatever provider is selected.
+        # "unknown" is usage whose model id states no provider (an unresolved
+        # application inference profile). Together with the unattributed dollars
+        # no provider can be named for, the parts add up to the scope's total.
+        "by_provider": {k: round(v, 6) for k, v in sorted(alloc.by_provider.items())},
+        "unknown_provider_cost": round(alloc.by_provider.get(cost_alloc.UNKNOWN_PROVIDER, 0.0), 6),
+        "unattributed_no_provider_cost": round(alloc.unattributed_no_provider, 6),
         "by_endpoint": by_endpoint,
         "allocation_basis": alloc.basis,
         "window": {"start": f.start.isoformat(), "end": f.end.isoformat(), "days": days},
@@ -254,7 +277,10 @@ async def cost_by_account(f: FilterSet = Depends(parse_filters)):
             "previous_cost": pc,
             "currency": cur["currency"],
         })
-    out = [r for r in out if r["total_cost"] > 0 or not selection]
+    # Under a selection, drop accounts with nothing in it. An account whose share
+    # is a credit is kept: filtering on "> 0" left a table that added up to more
+    # than the headline.
+    out = [r for r in out if abs(r["total_cost"]) > 1e-9 or not selection]
     out.sort(key=lambda x: -x["total_cost"])
     return out
 
@@ -428,7 +454,9 @@ async def cost_by_model(
     # equals the same-scope CE total. Each amount stays on the date it was
     # billed. The whole sum used to be stamped on the last day of the window, so
     # $10 billed Monday and $20 billed Tuesday drew a single $30 Tuesday bar.
-    if alloc.unattributed:
+    # Emitted per entry, not when the SUM is non-zero: +$20 on Monday and -$20 on
+    # Tuesday are two entries, and a zero sum used to hide both.
+    if alloc.selected_unattributed:
         out.extend({
             "event_date": d.isoformat(),
             "model_label": cost_alloc.UNATTRIBUTED_LABEL,
@@ -436,6 +464,10 @@ async def cost_by_model(
             "currency": alloc.currency,
             "derived": True,
             "unattributed": True,
+            # The billed service, and the provider its name identifies (if any).
+            "service": service,
+            "provider": hint,
             "allocation_basis": alloc.basis,
-        } for d, amt in sorted(alloc.unattributed_by_date.items()) if amt != 0)
+        } for (d, service, hint), amt in sorted(
+            alloc.selected_unattributed.items(), key=lambda kv: (kv[0][0], kv[0][1])) if amt != 0)
     return sorted(out, key=lambda x: (x["event_date"], -x["total_cost"]))

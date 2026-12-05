@@ -17,7 +17,7 @@ import { useMemo, useState } from 'react';
 import {
   Container, Header, SpaceBetween, Box, Grid, BarChart, Alert, StatusIndicator, Link,
 } from '@cloudscape-design/components';
-import { useApi, fmt, fmtPct, accountName, useAccountNames } from '../api.js';
+import { useApi, fmt, fmtPct, accountName, useAccountNames, isAttributionActive } from '../api.js';
 import { ChartLoading, KpiCard, SectionHeader, CHART_I18N } from '../components/Common.jsx';
 import PaginatedTable from '../components/PaginatedTable.jsx';
 import EndpointSubTabs from '../components/EndpointSubTabs.jsx';
@@ -38,7 +38,7 @@ function fmtCurrency(amount, currency = 'USD', { compact = false } = {}) {
   return `${sym}${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-// Label the API uses for billed spend with no usage data to attribute it to.
+// Label the API uses for billed spend that no collected model usage matched.
 const UNATTRIBUTED = '__unattributed__';
 
 function modelShort(id) {
@@ -59,7 +59,7 @@ function deltaCell(cur, prev) {
 export default function CostTab({ filters, onInfo }) {
   useAccountNames();   // resolve account names for the Account name cells
   // Cost Explorer bills Bedrock per account/service/region — it has NO
-  // runtime-vs-mantle dimension. The 'all' view shows the exact CE dollars;
+  // runtime-vs-mantle dimension. The 'all' view shows the CE dollars Lens ingested;
   // the runtime/mantle sub-tabs show that endpoint's ALLOCATED share (the real
   // CE total apportioned per model/account/day by token-cost weight). Labeled
   // as an allocation so it's never mistaken for a billed per-endpoint figure.
@@ -116,7 +116,7 @@ function CostBody({ filters, endpoint, onInfo }) {
       m.set(r.event_date, (m.get(r.event_date) || 0) + Number(r.total_cost || 0));
     }
     return [...byCatDate.entries()].map(([cat, m]) => ({
-      title: cat === UNATTRIBUTED ? 'Unattributed (no usage data)' : modelShort(cat),
+      title: cat === UNATTRIBUTED ? 'Unattributed (no matching usage)' : modelShort(cat),
       type: 'bar',
       // Sort points chronologically — the API returns rows grouped by model,
       // so without this the categorical x-axis renders days out of order
@@ -152,7 +152,28 @@ function CostBody({ filters, endpoint, onInfo }) {
   // model, endpoint or provider, so say so instead of drawing an unexplained bar.
   const unattributed = Number(s.scope_unattributed_cost || 0);
   const scopeTotal = Number(s.scope_total_all_endpoints || 0);
-  const allUnattributed = scopeTotal > 0 && unattributed >= scopeTotal * 0.995;
+  // "No usage at all" only when NOTHING was attributed. A fixed 99.5% threshold
+  // said so even when some dollars did have a model allocation.
+  const allUnattributed = scopeTotal > 0 && (scopeTotal - unattributed) < 0.005;
+  const unattributedServices = Array.isArray(s.unattributed_by_service) ? s.unattributed_by_service : [];
+  // Usage whose model id states no provider (an unresolved application inference
+  // profile). It is in the total and under no provider selection.
+  const unknownProvider = Number(s.unknown_provider_cost || 0);
+  // An attribute filter is applied to the headline and the daily chart only.
+  // Both show this selection's dollars divided among the attribute's values:
+  // each model's spend for an account and day goes to the usage of that model
+  // there that carries the attribute, in proportion to the tokens it accounts
+  // for. The rest belongs to no value. The API reports it (negative when it is a
+  // credit) and the tab says so instead of showing an unexplained gap.
+  const attributeFilter = isAttributionActive()
+    && Array.isArray(filters.tag_filter) && filters.tag_filter.length > 0;
+  const notAttributable = attributeFilter ? Number(s.not_attributable_cost || 0) : 0;
+  const otherRegions = attributeFilter ? Number(s.other_regions_cost || 0) : 0;
+  const selectionTotal = Number(s.selection_total_cost || 0);
+  const unmatchedModels = attributeFilter && Array.isArray(s.unmatched_usage_models)
+    ? s.unmatched_usage_models : [];
+  // A selection with nothing in it is not a billing problem.
+  const emptySelection = isSelection && s.scope_has_billing && Number(s.total_cost || 0) === 0;
 
   return (
     <SpaceBetween size="l">
@@ -165,36 +186,94 @@ function CostBody({ filters, endpoint, onInfo }) {
           {provider && <strong>{provider}</strong>}
           {provider && onEndpoint && ' on '}
           {onEndpoint && <strong>bedrock-{endpoint}</strong>} —
-          the invoice-accurate Cost Explorer total apportioned per model/account/day
+          the Cost Explorer spend Lens has ingested, apportioned per model/account/day
           by token-cost weight. AWS bills Bedrock without an endpoint or provider
           dimension, so this is an allocation, not a billed amount.
           {' '}Select <strong>All</strong>{provider ? ' and clear the provider filter' : ''} for
-          the exact Cost Explorer dollars.
+          the ingested Cost Explorer total.
         </Alert>
       )}
       {unattributed > 0.005 && (
         <Alert type="warning"
                header={allUnattributed
-                 ? 'No usage data for this period, so spend cannot be split by model'
+                 ? 'No collected model usage matched these charges, so spend cannot be split by model'
                  : 'Some spend is not attributed to a model'}>
-          {fmtCurrency(unattributed, currency)} of billed spend has no token usage on the
-          same account and day, so it is not attributed to any model, endpoint or
-          provider. {allUnattributed
-            ? 'Usage metrics were not collected for this period. '
-            : 'Usage metrics are missing for part of this period. '}
-          Check that the monitored Regions include the Regions where you call Bedrock
-          and that the latest ingestion run completed. This is also expected for days
-          older than the usage history that has been ingested.
+          {fmtCurrency(unattributed, currency)} of billed spend has no matching model usage
+          on the same account and day, so it is not attributed to any model.{' '}
+          {allUnattributed
+            ? 'No collected model usage matched these charges. '
+            : 'Matching usage is missing for part of this period. '}
+          A charge is matched to usage of the model its service names, on the same
+          account and day; usage of other models does not count. Check that the
+          monitored Regions include the Regions where you call Bedrock and that the
+          latest ingestion run completed. This is also expected for days older than
+          the usage history that has been ingested, and for charges that are not
+          per-token model usage.
+          {unattributedServices.length > 0 && (
+            <ul>
+              {unattributedServices.map(u => (
+                <li key={u.service}>{u.service}: {fmtCurrency(u.total_cost, currency)}</li>
+              ))}
+            </ul>
+          )}
+        </Alert>
+      )}
+      {unknownProvider > 0.005 && (
+        <Alert type="info" header="Some usage has no identifiable provider">
+          {fmtCurrency(unknownProvider, currency)} is allocated to usage whose model ID does
+          not name a provider, for example an application inference profile that has not
+          been resolved to its model.{' '}
+          {provider
+            ? `It is part of the ${fmtCurrency(scopeTotal, currency)} Cost Explorer total for this window and is not in the ${provider} figure shown here.`
+            : "It is included in the total shown here and in no provider's share."}
+        </Alert>
+      )}
+      {attributeFilter && (
+        <Alert type="info" header="The attribute filter applies to the headline and daily chart">
+          Cost Explorer has no attribute dimension. Each model's spend for an account and
+          day is divided among the usage of that model that carries the attribute, in
+          proportion to the tokens that usage accounts for. The account, model and
+          concentration tables below
+          are not filtered by attribute.
+          {notAttributable > 0.005 && (
+            <>
+              {' '}{fmtCurrency(notAttributable, currency)} of the{' '}
+              {fmtCurrency(selectionTotal, currency)} for this selection is not assigned to
+              any value: it is spend on models, accounts or days with no usage carrying the
+              attribute, the share of a model's spend that belongs to usage without it, or
+              spend with no model usage collected.
+            </>
+          )}
+          {notAttributable < -0.005 && (
+            <>
+              {' '}A credit of {fmtCurrency(-notAttributable, currency)} in this selection
+              falls on days with no usage carrying the attribute, so it is not deducted from
+              any value. The values can therefore add up to more than the{' '}
+              {fmtCurrency(selectionTotal, currency)} shown without the attribute.
+            </>
+          )}
+          {Math.abs(otherRegions) > 0.005 && (
+            <>
+              {' '}The selected values account for a further{' '}
+              {fmtCurrency(otherRegions, currency)} outside the selected Region.
+            </>
+          )}
+          {unmatchedModels.length > 0 && (
+            <>
+              {' '}Usage carrying the attribute was reported under model names that match
+              no model used here, so it takes no share: {unmatchedModels.join(', ')}.
+            </>
+          )}
         </Alert>
       )}
       {/* 1. KPI ribbon */}
       <Grid gridDefinition={[{ colspan: 3 }, { colspan: 3 }, { colspan: 3 }, { colspan: 3 }]}>
         {(() => {
-          // CE gives an invoice-accurate TOTAL but no runtime-vs-mantle
+          // CE gives the billed TOTAL Lens ingested but no runtime-vs-mantle
           // dimension. The endpoint sub-tabs above already pick the endpoint,
           // so the tile carries no toggle of its own: on an endpoint sub-tab
           // the headline is that endpoint's ALLOCATED slice (total split by
-          // token-cost weight) and the caption carries the exact CE total for
+          // token-cost weight) and the caption carries the ingested CE total for
           // the same window and accounts (`scope_total_all_endpoints`; the
           // scoped response's `total_cost` is already the slice). On 'all' it
           // is the total plus the runtime·mantle split line.
@@ -237,6 +316,21 @@ function CostBody({ filters, endpoint, onInfo }) {
         />
       }>
         {byModelChart.loading ? <ChartLoading height={300} /> :
+          spendStackedSeries.length === 0 && attributeFilter && s.scope_has_billing ? (
+            <Alert type="info" header="No spend is attributed to this attribute selection">
+              {fmtCurrency(selectionTotal, currency)} was billed for this selection, and none
+              of it is for a model, account and day with usage carrying the selected
+              attribute. Clear the attribute filter to see the spend by model.
+            </Alert>
+          ) :
+          spendStackedSeries.length === 0 && emptySelection ? (
+            <Alert type="info" header="No spend matches this selection">
+              Nothing billed in this window is attributed to
+              {provider ? ` ${provider}` : ''}{provider && onEndpoint ? ' on' : ''}
+              {onEndpoint ? ` bedrock-${endpoint}` : ''}. The Cost Explorer total for the
+              window is {fmtCurrency(scopeTotal, currency)}.
+            </Alert>
+          ) :
           spendStackedSeries.length === 0 ? (
             <Alert type="info" header="No Cost Explorer data in this window">
               <p>

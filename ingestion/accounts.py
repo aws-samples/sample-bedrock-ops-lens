@@ -292,7 +292,12 @@ def discover_accounts(args) -> list[MonitoredAccount]:
     if cfg.monitored_accounts.mode == "discover-ou":
         return discover_from_ous(cfg.monitored_accounts.ou_ids)   # strict: no fallback
     m = cfg.monitored_accounts.mode
-    if m == "explicit" and cfg.monitored_accounts.ids:
+    if m == "explicit":
+        # An explicit scope with no IDs is not "the caller's account": falling
+        # through to it silently changed which account was collected.
+        if not cfg.monitored_accounts.ids:
+            raise ValueError(
+                "monitored_accounts mode is 'explicit' but no account IDs are configured")
         return [MonitoredAccount(accountId=a) for a in cfg.monitored_accounts.ids]
     if m == "discover-org":
         try:

@@ -30,9 +30,17 @@ the repository does not create them.
 
 Use the commands in the [README quick start](../README.md#quick-start). Before
 running them, edit `config.yaml` for `deploy_region`, collection Regions, and
-other settings. `DEPLOY_REGION` overrides `deploy_region`; otherwise deployment
-falls back to `us-east-1`. The script deliberately ignores a leftover
+other settings. `DEPLOY_REGION` overrides `deploy_region`. `us-east-1` is used
+only when neither is set. The script deliberately ignores a leftover
 `AWS_REGION` or `AWS_DEFAULT_REGION` when choosing the deployment Region.
+`deploy.sh` and `setup-pipeline.sh` read `deploy_region` with the same parser as
+the validator; a value they cannot read stops the run instead of falling back.
+Reading `config.yaml` needs `PyYAML`. On a Python without it, `deploy.sh` and
+`setup-pipeline.sh` stop before any AWS call and ask for `PyYAML` or
+`DEPLOY_REGION`; with `DEPLOY_REGION` set, `setup-pipeline.sh` does not read the
+file at all.
+Account IDs in `config.yaml` are read exactly as written and must be 12 digits,
+quoted or not.
 
 The quick start explicitly sets `ENABLE_ORGANIZATIONS_DISCOVERY=false`, omitting
 Organizations permissions. The example configuration starts in single-account
@@ -163,7 +171,14 @@ on the same account and day, Cost Insights shows it as **Unattributed** and
 says so in a banner. Check, in order:
 
 1. The initial ingestion line printed by `deploy.sh`, or the per-module return
-   codes from a [manual run](operations.md#daily-refresh). `cw_metrics` must be 0.
+   codes from a [manual run](operations.md#daily-refresh). `cw_metrics` must be 0
+   and must show the account/Region pairs it collected. A run that collected
+   from no pairs, or whose Region settings cannot work, is reported as partial.
+   So is an account and Region where CloudWatch answered a metric query with
+   anything other than an explicit `Complete` (`Forbidden`, `InternalError`, or
+   no status at all): that pair is counted as failed, and the values already
+   stored for it are left as they were. A Region the collector does not apply
+   to, such as one without bedrock-mantle, is reported as skipped.
 2. `monitored_regions` in `config.yaml`. The Regions must include the Regions
    your applications call Bedrock in. `deploy.sh` prints the resolved list as
    `Collecting from: ...`; change the file and redeploy to alter it.

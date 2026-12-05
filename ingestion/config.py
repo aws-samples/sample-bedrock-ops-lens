@@ -139,6 +139,8 @@ class Config:
 # List values and validation
 # ---------------------------------------------------------------------------
 VALID_REGION_PRESETS = ("us-major", "us-eu-apac", "all", "explicit")
+# Overrides deploy.sh honours when it resolves the account scope.
+_ACCOUNT_SCOPE_OVERRIDES = ("MONITORED_ACCOUNTS_MODE", "MONITORED_ACCOUNTS_IDS", "MONITORED_OU_IDS")
 # Shape only (us-east-1, us-gov-west-1, ap-southeast-2). Whether Bedrock is
 # offered in a Region is for the API to say; this catches typos and mis-typed
 # YAML before they become nine unreachable endpoints.
@@ -171,19 +173,30 @@ def _as_list(value, key: str) -> list[str]:
 
 
 def _account_ids(value, key: str) -> list[str]:
-    """Account IDs as text.
+    """Account IDs exactly as written, each one 12 digits.
 
-    YAML reads an unquoted ID as a number. One that starts with 0 then loses its
-    leading zeros (or is read as octal) and cannot be recovered, so it must be
-    quoted. A 12-digit number never came from such an ID and is accepted.
+    `value` comes from the text view of the file (see `_text_view`), never from
+    YAML's typed values. YAML turns an unquoted ID into a number first:
+    `02222222222222` is read as octal, `1_234_567_890_12` and `0x1CBE991A14` as
+    integers, and each of those arrives as a DIFFERENT 12-digit account that
+    then passes a digits-only check. Validating the written text rejects them,
+    and keeps an unquoted ID with leading zeros intact.
     """
-    items = value if isinstance(value, (list, tuple)) else ([] if value is None else [value])
-    for item in items:
-        if isinstance(item, int) and not isinstance(item, bool) and len(str(item)) != 12:
-            raise ValueError(
-                f'{key}: quote account IDs, for example "012345678901". An unquoted ID '
-                "that starts with 0 is read as a number and loses its leading zeros")
-    return _as_list(value, key)
+    ids = _as_list(value, key)
+    for item in ids:
+        if not re.fullmatch(r"[0-9]{12}", item):
+            raise ValueError(f"{key}: '{item}' is not a 12-digit AWS account ID")
+    return ids
+
+
+def _text_view(path: Path) -> dict:
+    """The file with every scalar kept as the text that was written."""
+    try:
+        with path.open() as fh:
+            view = yaml.load(fh, Loader=yaml.BaseLoader)  # noqa: S506 - BaseLoader builds only str/list/dict
+    except (OSError, yaml.YAMLError):
+        return {}
+    return view if isinstance(view, dict) else {}
 
 
 def _section(raw: dict, name: str) -> dict:
@@ -204,6 +217,15 @@ def config_problems(cfg: "Config") -> tuple[list[str], list[str]]:
     """
     errors: list[str] = []
     warnings: list[str] = []
+    if not _REGION_RE.fullmatch(str(cfg.deploy_region)):
+        errors.append(
+            f"deploy_region: '{cfg.deploy_region}' is not an AWS Region name "
+            "(expected a name like us-east-1)")
+    scope = cfg.monitored_accounts
+    if scope.mode == "explicit" and not scope.ids:
+        warnings.append(
+            "monitored_accounts: mode 'explicit' has no account IDs. A new stack is "
+            "rejected with this scope, and an ingester running with it collects nothing")
     regs = cfg.monitored_regions
     if regs.preset not in VALID_REGION_PRESETS:
         try:
@@ -236,15 +258,28 @@ def config_problems(cfg: "Config") -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def check_file(path: str | Path) -> tuple[list[str], list[str]]:
-    """Validate config.yaml as written, ignoring environment overrides.
+def load_for_deployment(path: str | Path) -> "Config":
+    """The file as a deployment will use it: Regions from the file alone, account
+    scope with the MONITORED_ACCOUNTS_* overrides deploy.sh honours."""
+    scope_env = {k: os.environ[k] for k in _ACCOUNT_SCOPE_OVERRIDES if k in os.environ}
+    return load_config(Path(path), env=scope_env)
 
-    The file is baked into the Lambda image, so this is what a deployment will
-    run with. Returns (errors, warnings); never raises for a bad file.
+
+def check_file(path: str | Path) -> tuple[list[str], list[str]]:
+    """Validate config.yaml with the precedence the deployment itself uses.
+
+    Regions come from the file: it is baked into the Lambda image and nothing
+    in the deployment overrides it, so Region overrides in this shell are
+    ignored. Account scope is different: deploy.sh resolves it from the
+    MONITORED_ACCOUNTS_* overrides when they are set (and from the running
+    ingester on an update), so those overrides are honoured here too. A
+    placeholder ID in the file must not block a deployment whose scope the
+    operator supplied another way. Returns (errors, warnings); never raises
+    for a bad file.
     """
     p = Path(path)
     try:
-        cfg = load_config(p, env={})
+        cfg = load_for_deployment(p)
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)
         where = f" (line {mark.line + 1})" if mark is not None else ""
@@ -296,6 +331,9 @@ def load_config(path: str | Path | None = None, env=None) -> Config:
             raw = yaml.safe_load(fh) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"{p.name} must be a mapping of settings (see config.example.yaml)")
+    # Identifiers are read from the text view so YAML's number rules cannot
+    # change them (see _account_ids).
+    text = _text_view(p) if p.exists() else {}
 
     # ---- env overrides -----------------------------------------------------
     deploy_region = _env_str("DEPLOY_REGION", raw.get("deploy_region", "us-east-1"))
@@ -303,11 +341,10 @@ def load_config(path: str | Path | None = None, env=None) -> Config:
     accts_raw = _section(raw, "monitored_accounts")
     accts_mode = _env_str("MONITORED_ACCOUNTS_MODE", accts_raw.get("mode", "single"))
     accts_ids_env = env.get("MONITORED_ACCOUNTS_IDS")
+    accts_text = text.get("monitored_accounts") if isinstance(text.get("monitored_accounts"), dict) else {}
     accts_ids = tuple(_account_ids(
-        accts_ids_env if accts_ids_env is not None else accts_raw.get("ids"),
+        accts_ids_env if accts_ids_env is not None else (accts_text.get("ids") or None),
         "monitored_accounts.ids"))
-    if any(not re.fullmatch(r"[0-9]{12}", a) for a in accts_ids):
-        raise ValueError("monitored_accounts.ids must contain only 12-digit account IDs")
     ou_ids_env = env.get("MONITORED_OU_IDS")
     ou_ids = tuple(_as_list(
         ou_ids_env if ou_ids_env is not None else accts_raw.get("ou_ids"),
@@ -346,7 +383,7 @@ def load_config(path: str | Path | None = None, env=None) -> Config:
         external_id=      _env_str("BEDROCK_OPS_LENS_EXTERNAL_ID", iam_raw.get("external_id", "")),
     )
 
-    names_raw = raw.get("account_names") or {}
+    names_raw = text.get("account_names") if isinstance(text.get("account_names"), dict) else {}
     account_names = {str(k).strip(): str(v).strip()
                      for k, v in names_raw.items()
                      if str(k).strip().isdigit() and len(str(k).strip()) == 12 and str(v).strip()}

@@ -90,12 +90,14 @@ class FakeCW:
             metric = q["MetricStat"]["Metric"]["MetricName"]
             if metric in self.series:
                 results.append({
-                    "Id": q["Id"],
+                    "Id": q["Id"], "StatusCode": "Complete",
                     "Timestamps": [self.ts],
                     "Values": [float(self.series[metric])],
                 })
             else:
-                results.append({"Id": q["Id"], "Timestamps": [], "Values": []})
+                # CloudWatch reports a metric with no datapoints as Complete.
+                results.append({"Id": q["Id"], "StatusCode": "Complete",
+                                "Timestamps": [], "Values": []})
         return {"MetricDataResults": results}
 
 
@@ -436,9 +438,11 @@ async def test_ttft_has_its_own_sample_count():
             elif m == "TimeToFirstToken":
                 val = 100 if stat == "SampleCount" else 200
             if val is None:
-                results.append({"Id": q["Id"], "Timestamps": [], "Values": []})
+                results.append({"Id": q["Id"], "StatusCode": "Complete",
+                                "Timestamps": [], "Values": []})
             else:
-                results.append({"Id": q["Id"], "Timestamps": [TS], "Values": [float(val)]})
+                results.append({"Id": q["Id"], "StatusCode": "Complete",
+                                "Timestamps": [TS], "Values": [float(val)]})
         return {"MetricDataResults": results}
     cw.get_metric_data = per_metric
 

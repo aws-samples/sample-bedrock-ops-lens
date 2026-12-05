@@ -231,6 +231,10 @@ async def main() -> int:
             regions = load_config().resolved_regions()
         except Exception:
             regions = ["us-east-1"]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     conn = await asyncpg.connect(args.db_url)
     failures: list[tuple[str, str, str]] = []

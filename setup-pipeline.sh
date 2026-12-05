@@ -47,13 +47,14 @@ REQUESTED_ROLE_NAME="${BEDROCK_OPS_LENS_ROLE_NAME:-}"
 # config.yaml's deploy_region, else us-east-1. Deliberately ignores
 # AWS_REGION / AWS_DEFAULT_REGION from the shell — they're a footgun (the
 # central stack is region-pinned at deploy time).
+# The config value comes from the same parser deploy.sh uses
+# (scripts/deploy-region.py), so both scripts and the validator agree.
 if [[ -n "${DEPLOY_REGION:-}" ]]; then
     PIPELINE_REGION="$DEPLOY_REGION"
-elif [[ -r "$ROOT/config.yaml" ]]; then
-    PIPELINE_REGION="$(grep -E '^deploy_region:' "$ROOT/config.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'" | head -1)"
-    PIPELINE_REGION="${PIPELINE_REGION:-us-east-1}"
 else
-    PIPELINE_REGION="us-east-1"
+    PIPELINE_REGION_PY="$ROOT/.venv/bin/python"
+    [[ -x "$PIPELINE_REGION_PY" ]] || PIPELINE_REGION_PY="python3"
+    PIPELINE_REGION="$("$PIPELINE_REGION_PY" "$ROOT/scripts/deploy-region.py" "$ROOT/config.yaml")" || exit 2
 fi
 export AWS_REGION="$PIPELINE_REGION"
 export AWS_DEFAULT_REGION="$PIPELINE_REGION"
@@ -71,7 +72,7 @@ Scopes:
   --scope ou --ou-id ou-xxxx-yyyyyyyy[,ou-...] [--delegated-admin]
         Service-managed StackSet across every account in the OU(s), child OUs
         included. Auto-deploy is ON, so accounts joining the OU later are
-        auto-onboarded. The ingester is set to `discover-ou`: it resolves the
+        auto-onboarded. The ingester is set to 'discover-ou': it resolves the
         OU membership on every run and collects ONLY from those accounts, so
         accounts elsewhere in the organization are neither contacted nor
         reported as failures. Run from the management account, or pass
@@ -482,6 +483,7 @@ AWS_MAX_ATTEMPTS=1 aws lambda invoke \
     --invocation-type RequestResponse \
     --cli-read-timeout 910 \
     --region "$PIPELINE_REGION" \
+    --output json \
     "$INGEST_OUT" > "$PIPELINE_TMP/invoke.json"
 RC=$?
 set -e

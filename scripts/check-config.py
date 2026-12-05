@@ -25,7 +25,7 @@ def main(argv: list[str]) -> int:
         return 2
     path = Path(argv[1])
     try:
-        from ingestion.config import check_file, load_config
+        from ingestion.config import check_file, load_for_deployment
     except ImportError:
         print("ERROR: reading config.yaml needs PyYAML in this Python "
               "(pip install pyyaml). Nothing was created.", file=sys.stderr)
@@ -44,10 +44,14 @@ def main(argv: list[str]) -> int:
                 print(f"         {line}", file=sys.stderr)
         return 2
 
-    cfg = load_config(path, env={})
+    cfg = load_for_deployment(path)
     regions = cfg.monitored_regions
     if regions.preset == "all":
-        shown = "every enabled Region (discovered at run time)"
+        # The list is discovered when the ingester runs. If that discovery is
+        # denied a fixed list is used instead, so this line states the intent
+        # and the ingester log states what was actually attempted.
+        shown = ("every enabled Region, discovered at run time (the ingester log "
+                 "lists the Regions actually attempted)")
     else:
         shown = ", ".join(cfg.resolved_regions())
     print(f"    config.yaml: ok. Collecting from: {shown} (preset: {regions.preset})")

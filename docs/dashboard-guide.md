@@ -131,12 +131,71 @@ allocation: each day's charge is shared across the models that account used
 that day, weighted by token cost. The headline, the daily chart and the tables
 all read that one calculation, so they agree for the same selection.
 
-- **All** with no provider filter shows the exact Cost Explorer dollars.
+- **All** with no provider filter shows the Cost Explorer dollars Lens ingested.
+  Lens stores each account, service and day whose Cost Explorer amount is above
+  zero. A day that a credit or refund brings to zero or below for a service is
+  not stored, so a period with such days reads higher than the invoice.
 - **An endpoint tab or a provider filter** shows that selection's share, and the
-  headline notes the Cost Explorer total it was taken from.
-- **Unattributed** is billed spend with no token usage on the same account and
-  day. It stays on the day it was billed and belongs to no provider or
-  endpoint, so provider shares plus unattributed equal the billed total.
+  headline notes the Cost Explorer total it was taken from. A selection with
+  nothing in it says so; it is not a billing problem.
+- **A charge that names a model**, such as a "(Amazon Bedrock Edition)"
+  service, is allocated only to models whose own name has the words and the
+  version numbers the service states, and only to the provider the name
+  identifies. "Claude Opus 4" bills Claude Opus 4 and not Claude 3 Opus, whose
+  release date happens to contain a 4; a Cohere Embed charge is never placed on
+  an Amazon Titan Embed model because the names share words. A consolidated "Amazon Bedrock"
+  charge is shared over the models that no named service billed that account
+  and day. When every model in use is billed by a named service, the
+  consolidated charge has no usage behind it and is unattributed.
+- **Unattributed** is billed spend with no matching model usage on the same
+  account and day: usage that was not collected, usage in a Region that is not
+  monitored, or a charge that is not per-token model usage. It stays on the day
+  it was billed and the banner lists the services it came from. When the
+  service name identifies a provider, the amount still counts for that
+  provider; it is never moved to another family's models.
+- **Unknown provider** is usage whose model ID names no provider, for example an
+  application inference profile that has not been resolved. It is in the total
+  and in no provider's share.
+
+Providers, the unknown-provider amount and the unattributed dollars no provider
+can be named for add up to the Cost Explorer total.
+
+**With a custom-attribute filter active**, the headline and the daily chart show
+the same selection (window, accounts, endpoint and provider) divided among the
+attribute's values, at the grain the spend was allocated. Each model's spend
+for an account, day and endpoint goes to the usage of that model in that account
+that carries the attribute, in proportion to the tokens that usage accounts for.
+Nothing moves to another account, model or provider. What follows from that:
+
+- A value is shown the spend its own tokens account for. If one application tags
+  1% of a model's traffic, it is shown 1% of that model's spend, and the rest is
+  reported as not assigned to any value.
+- The values of an attribute plus the not-assigned amount add up to the figure
+  shown without the attribute. The not-assigned amount is spend on models,
+  accounts or days with no usage carrying the attribute, the share that belongs
+  to usage without it, and spend the tab already shows as unattributed because
+  no collected model usage matched it.
+- Usage is matched to the billed model ID by name. The routing prefix and the
+  inference profile geography are ignored, so
+  `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` is the model ID itself.
+  A name without a date or version, such as `claude-sonnet-4.5` or
+  `claude-3-5-sonnet`, means every billed release of that model in use that day
+  and is divided among them in proportion to their own usage. A name that states
+  a date or version is matched only to that release. A gateway alias that is not
+  a model name, such as `smart-model`, matches nothing; the tab lists such names.
+  Emit the Bedrock model ID to have that usage costed exactly.
+- Usage that reports its AWS account is matched only inside that account. Usage
+  that reports no account is matched across the accounts in view that have no
+  account-identified usage of that model, and is left out when the view is scoped
+  to specific accounts.
+- Request tags from invocation logs describe bedrock-runtime calls, so they can
+  claim runtime spend only. Calls made directly to a provider take no share of
+  the AWS bill.
+- With a Region selected, the tab also reports what the selected values account
+  for in other Regions.
+
+The account, model and concentration tables are not filtered by attribute, and
+the tab says so.
 
 AWS-side metrics, logs, and bills provide evidence about the activity each
 source observes. Request metadata and role-session names are caller-supplied;

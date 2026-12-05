@@ -101,7 +101,7 @@ export const SECTION_INFO = {
   /* --------------------------------------------------------------------- */
   'spend-by-model': {
     title: 'Spend by model',
-    body: 'Daily Bedrock spend in dollars. Sourced from AWS Cost Explorer (`ce:GetCostAndUsage`) at daily granularity, grouped by linked-account × service. Cost Explorer data lags 24-48h. When Cost Explorer returns a single consolidated "Amazon Bedrock" line item (most non-EDP customers), the per-model breakdown is derived by allocating the daily total in proportion to each model\'s token volume from CloudWatch — that case is disclosed in the chart description.',
+    body: 'Daily Bedrock spend in dollars. Sourced from AWS Cost Explorer (`ce:GetCostAndUsage`) at daily granularity, grouped by linked-account × service. Cost Explorer data lags 24-48h. When Cost Explorer returns a single consolidated "Amazon Bedrock" line item (most non-EDP customers), the per-model breakdown is derived by allocating the daily total in proportion to each model\'s token volume from CloudWatch — that case is disclosed in the chart description. Lens stores each account, service and day whose Cost Explorer amount is above zero. A day that a credit or refund brings to zero or below for a service is not stored, so a period with such days reads higher than the invoice.',
     why: 'Spend is the truth metric — request and token counts are useful but cost is what gets reviewed. Pairing daily spend with token mix lets you spot the small handful of expensive workloads driving most of the bill.',
     action: 'Review the largest billed workloads and their model-specific rates. For repeated prompt prefixes, check documented caching support and measured use in Ops Review before evaluating changes; low cache usage alone is not evidence of savings.',
     docLink: 'https://aws.amazon.com/bedrock/pricing/',
@@ -333,7 +333,7 @@ export const SECTION_INFO = {
   'insights-cost-pie': {
     title: 'Cost share by model',
     body: 'Top 8 models by real AWS Cost Explorer spend over the window. When Cost Explorer breaks Bedrock out per model (EDP/marketplace line items), these are exact. When Cost Explorer reports one consolidated "Amazon Bedrock" line (most accounts), the real CE total is allocated across models by their token usage — the header states which mode is in effect.',
-    why: 'Grounded in your actual invoice, not a price guess: the dollar total always matches Cost Explorer. Only the per-model split is approximated, and only when AWS itself doesn\'t provide one.',
+    why: 'Grounded in Cost Explorer, not a price guess: the total is the Cost Explorer spend Lens ingested. Only the per-model split is approximated, and only when AWS itself doesn\'t provide one. Days that a credit brings to zero or below are not stored, so the total can read higher than the invoice.',
     action: 'Use it to see which models dominate spend. The full daily trend and by-account breakdown live on the Cost Insights tab.',
   },
   'quota-drilldown': {
@@ -590,8 +590,8 @@ export const SECTION_INFO = {
   },
   'agents-cost': {
     title: 'Billed cost (Cost Explorer, real)',
-    body: 'Actual billed AgentCore charges pulled from Cost Explorer usage-type line items — real invoice dollars, not estimates derived from token math.',
-    why: 'Agent runtimes bill for compute/session time in ways token-based cost models miss entirely. This is the only number that reconciles with the AWS bill.',
+    body: 'Billed AgentCore charges pulled from Cost Explorer usage-type line items, not estimates derived from token math.',
+    why: 'Agent runtimes bill for compute/session time in ways token-based cost models miss entirely. This is the number to compare with the AWS bill; days that a credit brings to zero or below are not stored.',
     action: 'Compare against the invocation counts above — cost growing faster than invocations means longer sessions or heavier runtimes. Note Cost Explorer lags 24-48h, so today\'s usage appears in a day or two.',
     docLink: 'https://docs.aws.amazon.com/cost-management/latest/userguide/ce-what-is.html',
   },

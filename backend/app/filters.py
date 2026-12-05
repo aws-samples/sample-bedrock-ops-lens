@@ -136,6 +136,12 @@ def parse_filters(
             a.strip() for a in accounts.split(",")
             if a.strip().isdigit() and len(a.strip()) == 12
         )
+        # Ids were given and none is a 12-digit account: that is a selection of
+        # nothing, not "no account filter". Silently dropping the ids returned
+        # the whole fleet for `accounts=11111111111`.
+        given = [a.strip() for a in accounts.split(",") if a.strip() and a.strip() != "all"]
+        if given and not accounts_tuple:
+            invalid.append(("accounts", accounts))
 
     # tag_filter: collapse repeats per key
     tag_grouped: dict[str, list[str]] = {}

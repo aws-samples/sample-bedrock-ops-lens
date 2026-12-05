@@ -195,6 +195,10 @@ async def main() -> int:
                if args.regions else load_config().resolved_regions())
     if not accounts:
         return 2
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
     failures = 0
     conn = await asyncpg.connect(args.db_url)
     try:

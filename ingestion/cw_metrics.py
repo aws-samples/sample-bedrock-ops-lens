@@ -37,6 +37,7 @@ from .accounts import (
     discover_accounts,
     session_for,
 )
+from .outcomes import note_metric_status, require_metric_data
 
 DEFAULT_DB_URL = os.environ.get(
     "DATABASE_URL",
@@ -115,6 +116,7 @@ def _list_models(cw, namespace="AWS/Bedrock") -> list[tuple[str, str | None]]:
 def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) -> dict[str, dict]:
     """Run a batch of MetricDataQueries; return id → {timestamps, values}."""
     out: dict[str, dict] = {}
+    statuses: dict[str, str] = {}
     # CloudWatch API caps queries per call. Chunk to be safe.
     CHUNK = 500
     for i in range(0, len(queries), CHUNK):
@@ -132,12 +134,16 @@ def _get_metric_data(cw, queries: list[dict], start: datetime, end: datetime) ->
             resp = cw.get_metric_data(**kwargs)
             for r in resp["MetricDataResults"]:
                 rid = r["Id"]
+                note_metric_status(statuses, r)
                 cur = out.setdefault(rid, {"timestamps": [], "values": []})
-                cur["timestamps"].extend(r["Timestamps"])
-                cur["values"].extend(r["Values"])
+                cur["timestamps"].extend(r.get("Timestamps", []))
+                cur["values"].extend(r.get("Values", []))
             next_token = resp.get("NextToken")
             if not next_token:
                 break
+    # A Forbidden or failed query returns no datapoints and raises nothing; the
+    # upserts below REPLACE stored values, so it would be written as zero.
+    require_metric_data(statuses, [q["Id"] for q in queries])
     return out
 
 
@@ -606,6 +612,10 @@ async def main() -> int:
             regions = load_config().resolved_regions()
         except Exception:
             regions = ["us-east-1"]
+    if not regions:
+        from .outcomes import NO_REGIONS_MESSAGE
+        print(NO_REGIONS_MESSAGE, file=sys.stderr)
+        return 1
 
     print(f"Ingesting CW metrics: {len(accts)} account(s), regions={regions} "
           f"start={start.date()} end={end.date()}")
@@ -633,23 +643,29 @@ async def main() -> int:
                     print(f"  [{acct}/{region}] ERROR — {msg}", flush=True)
                     failures.append((acct, region, msg))
 
-        # Stamp metadata.
-        await conn.execute(
-            """
-            INSERT INTO ingestion_meta (key, value, updated_at)
-            VALUES ('last_cw_metrics_refresh', $1, now()),
-                   ('last_cw_metrics_accounts', $2, now()),
-                   ('last_cw_metrics_regions', $3, now())
-            ON CONFLICT (key) DO UPDATE SET
-                value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-            """,
-            datetime.now(timezone.utc).isoformat(),
-            ",".join(a.accountId for a in accts),
-            ",".join(regions),
-        )
+        # Stamp metadata, but only when something was collected. The dashboard
+        # header reads this as "metrics are fresh"; a run in which every account
+        # and Region failed used to move it anyway.
+        from .outcomes import failed_pairs
+        if failed_pairs(failures, len(regions)) < len(accts) * len(regions):
+            await conn.execute(
+                """
+                INSERT INTO ingestion_meta (key, value, updated_at)
+                VALUES ('last_cw_metrics_refresh', $1, now()),
+                       ('last_cw_metrics_accounts', $2, now()),
+                       ('last_cw_metrics_regions', $3, now())
+                ON CONFLICT (key) DO UPDATE SET
+                    value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                """,
+                datetime.now(timezone.utc).isoformat(),
+                ",".join(a.accountId for a in accts),
+                ",".join(regions),
+            )
     finally:
         await conn.close()
 
+    from .outcomes import record_coverage
+    record_coverage("cw_metrics", len(accts) * len(regions), failed_pairs(failures, len(regions)))
     if failures:
         print(f"\nDONE with {len(failures)} failure(s):")
         for acct, region, msg in failures:

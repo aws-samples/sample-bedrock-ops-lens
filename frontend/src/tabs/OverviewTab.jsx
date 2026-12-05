@@ -409,7 +409,7 @@ function OverviewBody({ filters, onInfo }) {
                  value={fmtPct(errorRate)}
                  wow={[errorRate, errorRatePrev]} invert />
         {(() => {
-          // Cost Explorer gives an invoice-accurate TOTAL but no runtime-vs-
+          // Cost Explorer gives the billed TOTAL Lens ingested but no runtime-vs-
           // mantle dimension. On a specific endpoint sub-tab, show that
           // endpoint's ALLOCATED share (total split by each endpoint's
           // token-cost weight) rather than repeating the same flat total —
@@ -419,7 +419,7 @@ function OverviewBody({ filters, onInfo }) {
           const onEndpoint = (ep === 'runtime' || ep === 'mantle') && be;
           // The endpoint sub-tabs already pick the endpoint, so the tile has no
           // toggle of its own. On an endpoint sub-tab the headline is that
-          // endpoint's allocated slice and the caption carries the exact CE
+          // endpoint's allocated slice and the caption carries the ingested CE
           // total for the same window and accounts (`scope_total_all_endpoints`;
           // the scoped response's `total_cost` is already the slice). The WoW
           // badge describes the scoped total, so it stays off there.
